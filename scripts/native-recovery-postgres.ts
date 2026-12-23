@@ -29,10 +29,18 @@ try {
     if (existsSync(marker) && existsSync(join(data, 'postmaster.pid'))) {
       const bin = readFileSync(marker, 'utf8')
       assert(bin.startsWith('/usr/lib/postgresql/') && !bin.includes('\n'))
-      run(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', 'stop'])
+      run(join(bin, 'pg_ctl'), ['-D', data, '-m', 'fast', '-w', 'stop'])
+      writeFileSync(join(root, 'stopped.json'), JSON.stringify({ cleanStop: true, source: process.env.GITHUB_SHA }), { mode: 0o600 })
     }
   } else throw new Error('Unknown operation')
-} catch {
+} catch (error: any) {
+  try {
+    if (process.env.RUNNER_TEMP) {
+      const evidence = join(process.env.RUNNER_TEMP, 'recovery-private')
+      mkdirSync(evidence, { recursive: true, mode: 0o700 })
+      writeFileSync(join(evidence, `postgres-${process.argv[2]}-failure.log`), `${error.stdout ?? ''}\n${error.stderr ?? ''}`, { mode: 0o600 })
+    }
+  } catch { /* Never expose private subprocess output. */ }
   console.error('Owned native PostgreSQL operation failed; inspect runner-private evidence.')
   process.exitCode = 1
 }

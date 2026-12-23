@@ -40,6 +40,12 @@ jobs:
       - name: Stop only owned PostgreSQL
         if: always()
         run: node --experimental-strip-types scripts/native-recovery-postgres.ts stop
+      - name: Seal and retain private evidence after owned PostgreSQL stop
+        if: always()
+        env:
+          RECOVERY_EVIDENCE_UPLOAD_URL: ${{ secrets.RECOVERY_EVIDENCE_UPLOAD_URL }}
+          RECOVERY_QUALIFICATION_STATUS: ${{ job.status }}
+        run: node --experimental-strip-types scripts/retain-recovery-evidence.ts
       - name: Retain only package archives and release manifest (never logs or database)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

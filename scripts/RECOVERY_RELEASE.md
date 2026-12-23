@@ -31,10 +31,36 @@ could mask replay. This is package-release qualification, not full hosted task
 graph, human ingress, original Pi-session restoration, or external exactly-once
 side effects. Existing adapter tests use PGlite, distinct from the native proof.
 
-Only archives and manifest.json cross jobs as an Actions artifact. Raw database,
-server/test logs and consumer lock/tree stay runner-private; parent must retain
-available private evidence before runner cleanup. They must never be uploaded as
-build manifests or public artifacts.
+Only archives and manifest.json cross jobs as an Actions artifact. After the
+always-run owned PostgreSQL fast/clean shutdown, `retain-recovery-evidence.ts`
+always seals private evidence, including failed checks. Parent supplies exactly
+one secret `RECOVERY_EVIDENCE_UPLOAD_URL`: short-lived HTTPS presigned create-only
+PUT for one private object. No AWS account credentials, read/list permissions or
+publication token are supplied. Missing capability blocks retention/qualification.
+
+The private `recovery-private-v1` container is gzip-compressed JSON with exact
+source commit, actual GITHUB_RUN_ID/RUN_ATTEMPT/JOB, qualification status, shutdown
+classification, and per-file relative path, byte length, SHA256 and base64 bytes.
+Only owned `recovery-private` and `recovery-native-postgres` roots are captured;
+symlinks, hardlinked files, unowned paths and node_modules are refused. Raw DB is
+included only after an explicit matching clean-stop record with no postmaster PID;
+otherwise logs/metadata are retained and qualification is blocked. Native consumer
+private observation files contain actual run/event envelopes, pending delivery
+and effect/resolution counts per case/mode, including available failure readback.
+SIGKILL processes cannot run finally; subsequent recovery/read observations and
+stopped raw DB provide their durable facts. No payload is printed.
+
+The locally sealed file and transfer-intent metadata are outside capture roots in
+`$RUNNER_TEMP/recovery-evidence-operation`, mode 0700 (files 0600). Upload uses
+built-in fetch once, Content-Type application/gzip and If-None-Match *, no redirect
+or retry. Intent is persisted before PUT. Disconnect, timeout, HTTP failure or
+unknown effect stops with reconciliation-needed, never re-PUT; a repeated local
+invocation refuses the existing operation directory. An acknowledged PUT still
+requires parent exact-private-object readback and identity/file-hash checks.
+Every new hosted verification intent needs a fresh object/capability; parent must
+not replay a job with an uncertain previous transfer. The URL is neither logged
+nor stored in capture/operation files. Do not provide it to install/test steps.
+Raw evidence must never become a build manifest or public artifact.
 
 Publication checks the live remote tag commit. Annotated tags are refused. It
 creates one draft, uploads each asset once, downloads and hashes every asset,

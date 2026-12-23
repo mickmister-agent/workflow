@@ -1,7 +1,7 @@
 // Copied into the fresh consumer directory before execution. All bare imports
 // resolve there, never in the source checkout or orchestration script directory.
 import assert from 'node:assert/strict'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -114,5 +114,24 @@ try {
     } else throw new Error('Unknown consumer mode')
   }
 } finally {
+  // Actual native readback, including failed assertions. No payload on stdout.
+  if (mode !== 'migrate') {
+    try {
+      const observedRun = await store.loadRun(runId)
+      const events = await store.readEvents({ runId })
+      const pending = await store.loadPendingDelivery(runId)
+      const effects = await client.query('select count(*)::int as n from release_consumer_effects where run_id=$1', [runId])
+      writeFileSync(resolve(process.env.RUNNER_TEMP!, 'recovery-private', `${mode}-${runId}-observations.json`), JSON.stringify({
+        source: process.env.GITHUB_SHA, githubRunId: process.env.GITHUB_RUN_ID,
+        attempt: process.env.GITHUB_RUN_ATTEMPT, job: process.env.GITHUB_JOB,
+        case: { runId, kind, boundary, mode }, run: observedRun, events,
+        pendingDelivery: pending ?? null, pendingDeliveryCount: pending ? 1 : 0,
+        effectCount: effects.rows[0].n,
+        resolutionCount: events.filter((e: any) => e.eventType === (kind === 'signal' ? 'SIGNAL_RESOLVED' : 'APPROVAL_RESOLVED')).length,
+      }, null, 2), { mode: 0o600 })
+    } catch {
+      writeFileSync(resolve(process.env.RUNNER_TEMP!, 'recovery-private', `${mode}-${runId}-observation-error.json`), JSON.stringify({ runId, mode, observation: 'readback-failed' }), { mode: 0o600 })
+    }
+  }
   await client.end()
 }

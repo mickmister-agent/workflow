@@ -61,7 +61,9 @@ export function verify(directory: string, expectedSha: string) {
     assert.deepEqual(closure, expected)
     assert.deepEqual(p.closure, expected)
     for (const [file, hash] of Object.entries(p.contents) as [string, string][]) {
-      assert.equal(digest(run('tar', ['-xOzf', join(directory, p.archive), `package/${file}`])), hash)
+      const packagedHash = digest(run('tar', ['-xOzf', join(directory, p.archive), `package/${file}`]))
+      assert.equal(packagedHash, hash)
+      assert.equal(packagedHash, manifest.sourceFiles[`packages/${packages[i][0]}/${file}`], 'Packaged content differs from verified source')
     }
     if (i === 2) {
       assert.deepEqual(Object.keys(p.contents).sort(), ['DELIVERY_RECOVERY.md', 'SCHEMA_MIGRATIONS.md', 'migrations/0000_workflow_store.sql', 'migrations/0001_fair_timer_claims.sql', 'migrations/0002_delivery_recovery.sql'].sort())
@@ -166,7 +168,7 @@ function selftest() {
     const contents: Record<string, string> = {}
     if (i === 2) for (const file of ['migrations/0000_workflow_store.sql', 'migrations/0001_fair_timer_claims.sql', 'migrations/0002_delivery_recovery.sql', 'DELIVERY_RECOVERY.md', 'SCHEMA_MIGRATIONS.md']) {
       mkdirSync(dirname(join(staging, 'package', file)), { recursive: true })
-      writeFileSync(join(staging, 'package', file), `fixture: ${file}\n`)
+      writeFileSync(join(staging, 'package', file), readFileSync(`packages/${folder}/${file}`))
       contents[file] = digest(readFileSync(join(staging, 'package', file)))
     }
     const archive = `${folder}-${version}.tgz`
@@ -188,8 +190,31 @@ function selftest() {
   entries[2].contents['migrations/0002_delivery_recovery.sql'] = 'bad'
   save()
   assert.throws(() => verify(output, source))
-  entries[2].contents['migrations/0002_delivery_recovery.sql'] = digest('fixture: migrations/0002_delivery_recovery.sql\n')
+  const sql = 'migrations/0002_delivery_recovery.sql'
+  entries[2].contents[sql] = sourceFiles[`packages/workflow-store-drizzle-postgres/${sql}`]
   save()
+  verify(output, source)
+  // Adversarial fixture: changed SQL AND matching contents/archive digests,
+  // but the independently verified committed source remains unchanged.
+  writeFileSync(join(root, 'workflow-store-drizzle-postgres', 'package', sql), 'NOT THE COMMITTED SOURCE\n')
+  const storeArchive = join(output, entries[2].archive)
+  run('tar', ['-czf', storeArchive, '-C', join(root, 'workflow-store-drizzle-postgres'), 'package'])
+  const changed = readFileSync(storeArchive)
+  entries[2].contents[sql] = digest('NOT THE COMMITTED SOURCE\n')
+  entries[2].sha256 = digest(changed)
+  entries[2].integrity = `sha256-${createHash('sha256').update(changed).digest('base64')}`
+  save()
+  assert.throws(() => verify(output, source), /Packaged content differs from verified source/)
+  console.log('R1: source-matching positive accepted; self-consistent changed SQL/manifest/archive rejected.')
+  // Restore source-consistent store archive so this refusal tests corruption independently.
+  writeFileSync(join(root, 'workflow-store-drizzle-postgres', 'package', sql), readFileSync(`packages/workflow-store-drizzle-postgres/${sql}`))
+  run('tar', ['-czf', storeArchive, '-C', join(root, 'workflow-store-drizzle-postgres'), 'package'])
+  const restored = readFileSync(storeArchive)
+  entries[2].contents[sql] = sourceFiles[`packages/workflow-store-drizzle-postgres/${sql}`]
+  entries[2].sha256 = digest(restored)
+  entries[2].integrity = `sha256-${createHash('sha256').update(restored).digest('base64')}`
+  save()
+  verify(output, source)
   writeFileSync(join(output, entries[0].archive), 'corrupted')
   assert.throws(() => verify(output, source))
   console.log('Release tooling selftest passed: valid fixture, wrong source/version/content/archive refusals (no network or dependencies).')

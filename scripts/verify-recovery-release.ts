@@ -15,11 +15,16 @@ try {
   mkdirSync(consumer, { mode: 0o700 })
   const dependencies = Object.fromEntries(manifest.packages.map((p: any) => [p.name, `file:${join(directory, p.archive)}`]))
   writeFileSync(join(consumer, 'package.json'), JSON.stringify({ private: true, type: 'module', packageManager: 'pnpm@10.33.2', dependencies: { ...dependencies, pg: '8.16.3', 'drizzle-orm': '0.45.2', '@opentelemetry/api': '1.9.1' }, pnpm: { overrides: dependencies } }, null, 2))
-  // This is an isolated non-workspace consumer; no sibling dependency links.
-  run('pnpm', ['install', '--ignore-scripts', '--no-frozen-lockfile'], consumer)
-  copyFileSync('scripts/recovery-consumer-worker.ts', join(consumer, 'worker.ts'))
   const privateDir = join(process.env.RUNNER_TEMP, 'recovery-private')
   mkdirSync(privateDir, { recursive: true, mode: 0o700 })
+  // This is an isolated non-workspace consumer; no sibling dependency links.
+  try {
+    writeFileSync(join(privateDir, 'consumer-install.log'), run('pnpm', ['install', '--ignore-scripts', '--no-frozen-lockfile'], consumer), { mode: 0o600 })
+  } catch (error: any) {
+    writeFileSync(join(privateDir, 'consumer-install.log'), `${error.stdout ?? ''}\n${error.stderr ?? ''}`, { mode: 0o600 })
+    throw error
+  }
+  copyFileSync('scripts/recovery-consumer-worker.ts', join(consumer, 'worker.ts'))
   copyFileSync(join(consumer, 'pnpm-lock.yaml'), join(privateDir, 'consumer-pnpm-lock.yaml'))
   // Worker verifies installed metadata and the actual transitive resolution
   // from each package; pnpm list's file-specifier display is not a version API.
