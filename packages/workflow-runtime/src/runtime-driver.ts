@@ -8,6 +8,7 @@ import type {
 import type {
   DeliverApprovalResult,
   DeliverSignalResult,
+  RunWriteFence,
   TimerWakeup,
   WorkflowExecution,
   WorkflowRegistration,
@@ -485,6 +486,7 @@ async function sweep<TWorkflows extends Record<string, WorkflowRegistration>>(
               config.store.releaseRunLease({
                 runId: claim.run.runId,
                 leaseOwner,
+                leaseGeneration: claim.run.lease?.generation,
               }),
           )
           throw error
@@ -772,12 +774,18 @@ async function driveClaimedRun<
         }
       }
 
-      const runStore = createRunStoreAdapter(config.store, telemetry)
+      const fence =
+        claim.run.lease?.generation === undefined
+          ? undefined
+          : { owner: leaseOwner, generation: claim.run.lease.generation }
+      const pending = await config.store.loadPendingDelivery?.(args.runId)
+      const runStore = createRunStoreAdapter(config.store, telemetry, fence)
       const heartbeat = startLeaseHeartbeat(config, telemetry, {
         workflowId: args.workflowId,
         workflowVersion: args.workflow.version,
         runId: args.runId,
         leaseOwner,
+        leaseGeneration: fence?.generation,
         leaseMs,
       })
       let heartbeatError: unknown
@@ -789,8 +797,8 @@ async function driveClaimedRun<
               runStore,
               runId: args.runId,
               input: args.input,
-              signalDelivery: args.signalDelivery,
-              approval: args.approval,
+              signalDelivery: pending?.signalDelivery ?? args.signalDelivery,
+              approval: pending?.approval ?? args.approval,
               recover: args.recover,
               threadId: args.threadId,
               publish: combinePublishers(config.publish, args.publish),
@@ -811,6 +819,7 @@ async function driveClaimedRun<
             args.runId,
             args.workflowId,
             args.now,
+            fence,
           )
           return events
         } finally {
@@ -825,7 +834,11 @@ async function driveClaimedRun<
               leaseOwner,
             },
             () =>
-              config.store.releaseRunLease({ runId: args.runId, leaseOwner }),
+              config.store.releaseRunLease({
+                runId: args.runId,
+                leaseOwner,
+                leaseGeneration: fence?.generation,
+              }),
           )
         }
       })()
@@ -872,6 +885,7 @@ async function syncTimerFromRunState<
   runId: string,
   workflowId: string,
   now: number,
+  fence?: RunWriteFence,
 ) {
   const state = await traceStoreOperation(
     telemetry,
@@ -895,6 +909,7 @@ async function syncTimerFromRunState<
     { workflowId, workflowVersion: state.workflowVersion, runId },
     () =>
       config.store.scheduleTimer({
+        fence,
         runId,
         workflowId,
         workflowVersion: state.workflowVersion,
@@ -1191,6 +1206,7 @@ function startLeaseHeartbeat<
     workflowVersion?: string
     runId: string
     leaseOwner: string
+    leaseGeneration?: number
     leaseMs: number
   },
 ) {
@@ -1224,6 +1240,7 @@ function startLeaseHeartbeat<
           },
           () =>
             config.store.heartbeatRunLease({
+              leaseGeneration: args.leaseGeneration,
               runId: args.runId,
               leaseOwner: args.leaseOwner,
               leaseMs: args.leaseMs,

@@ -88,9 +88,32 @@ Confirm the dry-run tarball includes every SQL file under `migrations/`.
 
 Apply `migrations/0001_fair_timer_claims.sql` once before deploying the timer
 fairness runtime. It adds `claim_order` with a zero default, preserving existing
-timers and leases. Fresh databases apply `0000_workflow_store.sql` then `0001`.
-`ensureSchema()` checks the configured tables and safely completes this upgrade;
-run it once during deployment, before starting workers.
+timers and leases. Keep this migration in the sequence; do not replace earlier
+migration history with a new baseline.
+
+For fresh databases, apply all package SQL files in order:
+
+1. `0000_workflow_store.sql`
+2. `0001_fair_timer_claims.sql`
+3. `0002_delivery_recovery.sql`
+
+For existing databases, apply only missing migrations in that same order before
+starting the matching runtime/store pair. `0002` adds
+`workflow_runs.lease_generation` (`bigint not null default 0`) and nullable
+`workflow_signal_deliveries.envelope` / `target` (`jsonb`) and `consumed_at`
+(`bigint`). Existing receipts remain legacy duplicate tombstones with null
+recovery fields; lost legacy payloads cannot be reconstructed by this migration.
+
+Drain and stop old workers before starting the new runtime/store pair; mixed old
+and new workers are not supported. Reconcile legacy receipts explicitly before
+rollout. See [DELIVERY_RECOVERY.md](./DELIVERY_RECOVERY.md) for paired-runtime
+rollout requirements, recovery semantics, and legacy receipt limits. This
+coordinated upgrade requires a minor changeset for both runtime and PG store,
+not the patch used for an independently backward-compatible additive change.
+
+`ensureSchema()` checks the configured tables and can complete these upgrades
+for explicit admin/bootstrap use; run it before starting workers, never from
+request handlers or sweeps.
 
 `getDrizzlePostgresWorkflowStoreMigrationSql()` returns the complete SQL for a fresh
 installation. For upgrades, use `getDrizzlePostgresWorkflowStoreMigrations()` and apply

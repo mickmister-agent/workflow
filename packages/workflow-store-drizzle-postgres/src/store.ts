@@ -1,6 +1,7 @@
 import { LogConflictError } from '@tanstack/workflow-core'
 import { sql } from 'drizzle-orm'
 import {
+  getDrizzlePostgresDeliveryRecoveryStatements,
   getDrizzlePostgresTimerFairnessStatements,
   getDrizzlePostgresWorkflowStoreSchemaStatements,
   qualifiedTableName,
@@ -30,6 +31,7 @@ import type {
   MarkRunFinishedArgs,
   MarkRunPausedArgs,
   MarkScheduleBucketStartedArgs,
+  PendingRunDelivery,
   ReadEventsArgs,
   ReleaseRunLeaseArgs,
   ReleaseTimerLeaseArgs,
@@ -37,6 +39,7 @@ import type {
   RunId,
   RunSummary,
   RunTimeline,
+  RunWriteFence,
   SaveRunStateArgs,
   ScheduleBucket,
   ScheduleBucketId,
@@ -87,6 +90,11 @@ export function createDrizzlePostgresWorkflowStore(
       // Idempotent DDL checks each configured table, even with a shared ledger.
       await withTransaction(db, async (tx) => {
         for (const statement of getDrizzlePostgresTimerFairnessStatements({
+          schema: options.schema,
+          tables: tableNames,
+        }))
+          await tx.execute(sql.raw(statement))
+        for (const statement of getDrizzlePostgresDeliveryRecoveryStatements({
           schema: options.schema,
           tables: tableNames,
         }))
@@ -146,9 +154,24 @@ export function createDrizzlePostgresWorkflowStore(
       return loadRunStateById(db, tableSql, runId)
     },
 
+    async loadPendingDelivery(runId) {
+      const rows = await queryRows<{ envelope: unknown }>(
+        db,
+        sql`
+        select envelope from ${tableSql.signalDeliveries}
+        where run_id = ${runId} and envelope is not null and consumed_at is null
+        order by created_at limit 1
+      `,
+      )
+      return rows[0]
+        ? (decodeJson(rows[0].envelope) as PendingRunDelivery)
+        : undefined
+    },
+
     async saveRunState(args: SaveRunStateArgs) {
       const state = args.state
       await withTransaction(db, async (tx) => {
+        await checkFence(tx, tableSql, state.runId, args.fence)
         await tx.execute(sql`
           insert into ${tableSql.runStates} (
             run_id,
@@ -274,6 +297,7 @@ export function createDrizzlePostgresWorkflowStore(
 
     async appendEvents(args: AppendEventsArgs): Promise<AppendEventsResult> {
       return withTransaction(db, async (tx) => {
+        await checkFence(tx, tableSql, args.runId, args.fence)
         await tx.execute(sql`
           insert into ${tableSql.eventLocks} (run_id, created_at)
           values (${args.runId}, ${Date.now()})
@@ -337,6 +361,79 @@ export function createDrizzlePostgresWorkflowStore(
               ${event.ts}
             )
           `)
+          if (
+            event.type === 'SIGNAL_RESOLVED' ||
+            event.type === 'APPROVAL_RESOLVED'
+          ) {
+            const id =
+              event.type === 'SIGNAL_RESOLVED'
+                ? event.signalId
+                : `approval:${event.approvalId}`
+            const rows = await queryRows<{
+              envelope: unknown
+              target: unknown
+              consumed_at: unknown
+            }>(
+              tx,
+              sql`
+              select envelope, target, consumed_at from ${tableSql.signalDeliveries}
+              where run_id = ${args.runId} and signal_id = ${id} for update
+            `,
+            )
+            const receipt = rows[0]
+            if (receipt?.envelope) {
+              if (!args.fence)
+                throw new Error(
+                  'Delivery consumption requires a runtime lease fence.',
+                )
+              const envelope = decodeJson(
+                receipt.envelope,
+              ) as PendingRunDelivery
+              const target = decodeJson(receipt.target) as {
+                stepId: string
+                historyIndex: number
+                workflowVersion?: string
+              }
+              const current = await loadRunById(tx, tableSql, args.runId)
+              if (current?.workflowVersion !== target.workflowVersion)
+                throw new Error('Delivery target version changed.')
+              const expected = envelope.signalDelivery
+                ? {
+                    type: 'SIGNAL_RESOLVED',
+                    stepId: target.stepId,
+                    ...envelope.signalDelivery,
+                  }
+                : {
+                    type: 'APPROVAL_RESOLVED',
+                    stepId: target.stepId,
+                    ...envelope.approval,
+                  }
+              const actual = { ...event } as Record<string, unknown>
+              delete actual.ts
+              expected.stepId = target.stepId
+              if (
+                receipt.consumed_at !== null ||
+                !jsonEqual(actual, expected) ||
+                args.expectedNextIndex !== target.historyIndex + 1
+              ) {
+                throw new Error(
+                  'Delivery resolution does not match its immutable target/envelope.',
+                )
+              }
+              await tx.execute(
+                sql`update ${tableSql.signalDeliveries} set consumed_at = ${event.ts} where run_id = ${args.runId} and signal_id = ${id}`,
+              )
+              await tx.execute(
+                sql`update ${tableSql.runStates} set status = 'running', awaiting = null, waiting_for = null, pending_approval = null where run_id = ${args.runId}`,
+              )
+              await tx.execute(
+                sql`update ${tableSql.runs} set status = 'running', awaiting = null, waiting_for = null, pending_approval = null, wake_at = null where run_id = ${args.runId}`,
+              )
+              await tx.execute(
+                sql`delete from ${tableSql.timers} where run_id = ${args.runId} and signal_id = ${id}`,
+              )
+            }
+          }
           nextIndex++
         }
 
@@ -356,6 +453,7 @@ export function createDrizzlePostgresWorkflowStore(
           set
             status = 'running',
             lease_owner = ${args.leaseOwner},
+            lease_generation = lease_generation + 1,
             lease_expires_at = ${args.now + args.leaseMs},
             updated_at = ${args.now}
           where run_id = ${args.runId}
@@ -382,6 +480,8 @@ export function createDrizzlePostgresWorkflowStore(
           updated_at = ${args.now}
         where run_id = ${args.runId}
           and lease_owner = ${args.leaseOwner}
+          and (${args.leaseGeneration ?? null}::bigint is null or lease_generation = ${args.leaseGeneration ?? null})
+          and lease_expires_at > ${args.now}
       `)
     },
 
@@ -393,6 +493,7 @@ export function createDrizzlePostgresWorkflowStore(
           lease_expires_at = null
         where run_id = ${args.runId}
           and lease_owner = ${args.leaseOwner}
+          and (${args.leaseGeneration ?? null}::bigint is null or lease_generation = ${args.leaseGeneration ?? null})
       `)
     },
 
@@ -449,6 +550,7 @@ export function createDrizzlePostgresWorkflowStore(
 
     async scheduleTimer(args: ScheduleTimerArgs) {
       await withTransaction(db, async (tx) => {
+        if (args.fence) await checkFence(tx, tableSql, args.runId, args.fence)
         await tx.execute(sql`
           insert into ${tableSql.timers} (
             run_id,
@@ -528,6 +630,10 @@ export function createDrizzlePostgresWorkflowStore(
       args: DeliverSignalArgs<TPayload>,
     ): Promise<DeliverSignalResult> {
       return withTransaction(db, async (tx) => {
+        await queryRows(
+          tx,
+          sql`select run_id from ${tableSql.runs} where run_id = ${args.runId} for update`,
+        )
         const run = await loadRunById(tx, tableSql, args.runId)
         if (!run) return { kind: 'not-found' }
 
@@ -537,9 +643,24 @@ export function createDrizzlePostgresWorkflowStore(
           args.runId,
           args.delivery.signalId,
         )
-        if (existingDelivery) return { kind: 'duplicate', run }
+        if (existingDelivery) {
+          if (
+            existingDelivery.envelope &&
+            !jsonEqual(existingDelivery.envelope, {
+              signalDelivery: args.delivery,
+            })
+          )
+            throw new Error('Conflicting delivery ID reuse.')
+          return { kind: 'duplicate', run }
+        }
 
-        if (!isRunWaitingForSignal(run, args.delivery)) {
+        if (
+          (run.lease && run.lease.expiresAt > Date.now()) ||
+          !isRunWaitingForSignal(run, args.delivery) ||
+          run.status === 'finished' ||
+          run.status === 'errored' ||
+          run.status === 'aborted'
+        ) {
           return { kind: 'not-waiting', run }
         }
 
@@ -552,11 +673,14 @@ export function createDrizzlePostgresWorkflowStore(
         )
         if (!inserted) return { kind: 'duplicate', run }
 
-        await tx.execute(sql`
-          delete from ${tableSql.timers}
-          where run_id = ${args.runId}
-            and signal_id = ${args.delivery.signalId}
-        `)
+        await retainDelivery(
+          tx,
+          tableSql,
+          run,
+          args.delivery.signalId,
+          { signalDelivery: args.delivery },
+          'signal',
+        )
 
         const rows = await queryRows<RunRow>(
           tx,
@@ -564,10 +688,6 @@ export function createDrizzlePostgresWorkflowStore(
             update ${tableSql.runs}
             set
               status = 'queued',
-              awaiting = null,
-              waiting_for = null,
-              pending_approval = null,
-              wake_at = null,
               updated_at = ${args.now}
             where run_id = ${args.runId}
             returning *
@@ -582,6 +702,10 @@ export function createDrizzlePostgresWorkflowStore(
       args: DeliverApprovalArgs,
     ): Promise<DeliverApprovalResult> {
       return withTransaction(db, async (tx) => {
+        await queryRows(
+          tx,
+          sql`select run_id from ${tableSql.runs} where run_id = ${args.runId} for update`,
+        )
         const run = await loadRunById(tx, tableSql, args.runId)
         if (!run) return { kind: 'not-found' }
 
@@ -592,9 +716,22 @@ export function createDrizzlePostgresWorkflowStore(
           args.runId,
           signalId,
         )
-        if (existingDelivery) return { kind: 'duplicate', run }
+        if (existingDelivery) {
+          if (
+            existingDelivery.envelope &&
+            !jsonEqual(existingDelivery.envelope, { approval: args.approval })
+          )
+            throw new Error('Conflicting delivery ID reuse.')
+          return { kind: 'duplicate', run }
+        }
 
-        if (!isRunWaitingForApproval(run, args.approval)) {
+        if (
+          (run.lease && run.lease.expiresAt > Date.now()) ||
+          !isRunWaitingForApproval(run, args.approval) ||
+          run.status === 'finished' ||
+          run.status === 'errored' ||
+          run.status === 'aborted'
+        ) {
           return { kind: 'not-waiting', run }
         }
 
@@ -606,6 +743,14 @@ export function createDrizzlePostgresWorkflowStore(
           args.now,
         )
         if (!inserted) return { kind: 'duplicate', run }
+        await retainDelivery(
+          tx,
+          tableSql,
+          run,
+          signalId,
+          { approval: args.approval },
+          'approval',
+        )
 
         const rows = await queryRows<RunRow>(
           tx,
@@ -613,10 +758,6 @@ export function createDrizzlePostgresWorkflowStore(
             update ${tableSql.runs}
             set
               status = 'queued',
-              awaiting = null,
-              waiting_for = null,
-              pending_approval = null,
-              wake_at = null,
               updated_at = ${args.now}
             where run_id = ${args.runId}
             returning *
@@ -768,15 +909,15 @@ export function createDrizzlePostgresWorkflowStore(
           with stale as (
             select run_id
             from ${tableSql.runs}
-            where status = 'running'
-              and lease_expires_at is not null
-              and lease_expires_at <= ${args.now}
+            where (status = 'running' and (lease_expires_at <= ${args.now} or lease_owner is null))
+               or (status = 'queued' and exists (select 1 from ${tableSql.signalDeliveries} d where d.run_id = ${tableSql.runs}.run_id and d.envelope is not null and d.consumed_at is null) and (lease_owner is null or lease_expires_at <= ${args.now}))
             order by updated_at asc, run_id asc
             limit ${args.limit}
             for update skip locked
           )
           update ${tableSql.runs} run
           set
+            lease_generation = lease_generation + 1,
             lease_owner = ${args.leaseOwner},
             lease_expires_at = ${args.now + args.leaseMs},
             updated_at = ${args.now}
@@ -847,6 +988,7 @@ interface RunRow {
   pending_approval: unknown
   wake_at: number | string | null
   lease_owner: string | null
+  lease_generation: number | string
   lease_expires_at: number | string | null
   created_at: number | string
   updated_at: number | string
@@ -985,17 +1127,17 @@ async function loadSignalDelivery(
   runId: RunId,
   signalId: string,
 ) {
-  const rows = await queryRows<{ run_id: string }>(
+  const rows = await queryRows<{ envelope: unknown }>(
     db,
     sql`
-      select run_id
+      select envelope
       from ${tables.signalDeliveries}
       where run_id = ${runId}
         and signal_id = ${signalId}
       limit 1
     `,
   )
-  return Boolean(rows[0])
+  return rows[0]
 }
 
 async function insertSignalDelivery(
@@ -1015,6 +1157,90 @@ async function insertSignalDelivery(
     `,
   )
   return Boolean(rows[0])
+}
+
+function jsonEqual(a: unknown, b: unknown): boolean {
+  const canonical = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonical)
+    if (value && typeof value === 'object')
+      return Object.fromEntries(
+        Object.entries(value)
+          .filter(([, v]) => v !== undefined)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => [k, canonical(v)]),
+      )
+    return value
+  }
+  return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b))
+}
+
+async function checkFence(
+  db: DrizzlePostgresDatabase,
+  tables: TableSqls,
+  runId: string,
+  fence?: RunWriteFence,
+) {
+  if (!fence) {
+    await queryRows(
+      db,
+      sql`select run_id from ${tables.runs} where run_id = ${runId} for update`,
+    )
+    const pending = await queryRows(
+      db,
+      sql`select run_id from ${tables.signalDeliveries} where run_id = ${runId} and envelope is not null`,
+    )
+    if (pending.length)
+      throw new Error('Retained delivery writes require a runtime lease fence.')
+    return
+  }
+  const rows = await queryRows(
+    db,
+    sql`select run_id from ${tables.runs} where run_id = ${runId} and lease_owner = ${fence.owner} and lease_generation = ${fence.generation} and lease_expires_at > ${Date.now()} for update`,
+  )
+  if (!rows.length)
+    throw new Error(
+      'Runtime write rejected: stale or expired lease generation.',
+    )
+}
+
+async function retainDelivery(
+  db: DrizzlePostgresDatabase,
+  tables: TableSqls,
+  run: WorkflowExecution,
+  id: string,
+  envelope: PendingRunDelivery,
+  kind: 'signal' | 'approval',
+) {
+  const pending = await queryRows(
+    db,
+    sql`select signal_id from ${tables.signalDeliveries} where run_id = ${run.runId} and envelope is not null and consumed_at is null`,
+  )
+  if (pending.length)
+    throw new Error('A delivery is already pending for this run.')
+  const history = await readStoredEvents(db, tables, { runId: run.runId })
+  const event = [...history]
+    .reverse()
+    .find(({ event }) =>
+      kind === 'signal'
+        ? event.type === 'SIGNAL_AWAITED' &&
+          event.name === envelope.signalDelivery!.name &&
+          event.stepId === run.waitingFor?.stepId
+        : event.type === 'APPROVAL_REQUESTED' &&
+          event.approvalId === envelope.approval!.approvalId &&
+          event.stepId === run.pendingApproval?.stepId,
+    )
+  if (!event || event.eventIndex !== history.length - 1)
+    throw new Error(
+      'Delivery requires an exact unresolved native historical wait target.',
+    )
+  const target = {
+    stepId: event.stepId,
+    historyIndex: event.eventIndex,
+    workflowVersion: run.workflowVersion,
+  }
+  await db.execute(
+    sql`update ${tables.signalDeliveries} set envelope = ${encodeJson(envelope)}::jsonb, target = ${encodeJson(target)}::jsonb where run_id = ${run.runId} and signal_id = ${id}`,
+  )
 }
 
 async function withTransaction<TResult>(
@@ -1073,6 +1299,7 @@ function runFromRow(row: RunRow): WorkflowExecution {
       row.lease_owner && row.lease_expires_at !== null
         ? {
             owner: row.lease_owner,
+            generation: Number(row.lease_generation),
             expiresAt: Number(row.lease_expires_at),
           }
         : undefined,

@@ -1,0 +1,75 @@
+name: Maintained recovery packages
+on:
+  workflow_dispatch:
+  push:
+    tags: ['recovery-*']
+permissions:
+  contents: read
+concurrency:
+  group: recovery-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'mickmister-agent/workflow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.23.5'
+      - name: Exact source and credential-free verification
+        run: node --experimental-strip-types scripts/release-recovery.ts guard
+      - name: Enable repository-pinned pnpm
+        run: node --experimental-strip-types scripts/release-recovery.ts bootstrap
+      - name: Install locked dependencies (no publication credential)
+        run: pnpm install --frozen-lockfile
+      - name: Existing suites, types and compiled package checks
+        run: |
+          node --experimental-strip-types scripts/check-recovery-packages.ts
+      - name: Assemble ordinary package archives and hash manifest
+        run: node --experimental-strip-types scripts/release-recovery.ts assemble
+      - name: Fresh runner-native PostgreSQL
+        run: node --experimental-strip-types scripts/native-recovery-postgres.ts start
+      - name: Fresh installed compiled consumer and process-crash proof
+        run: node --experimental-strip-types scripts/verify-recovery-release.ts
+      - name: Stop only owned PostgreSQL
+        if: always()
+        run: node --experimental-strip-types scripts/native-recovery-postgres.ts stop
+      - name: Retain only package archives and release manifest (never logs or database)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: recovery-packages-${{ github.sha }}
+          path: |
+            recovery-dist/*.tgz
+            recovery-dist/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    if: github.repository == 'mickmister-agent/workflow' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/recovery-')
+    needs: qualify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.23.5'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: recovery-packages-${{ github.sha }}
+          path: recovery-dist
+      - name: Recheck source-bound closure then publish once, or reconcile read-only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node --experimental-strip-types scripts/release-recovery.ts publish

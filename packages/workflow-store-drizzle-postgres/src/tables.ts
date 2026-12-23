@@ -32,6 +32,9 @@ export const workflowRuns = pgTable(
     wakeAt: bigint('wake_at', { mode: 'number' }),
     leaseOwner: text('lease_owner'),
     leaseExpiresAt: bigint('lease_expires_at', { mode: 'number' }),
+    leaseGeneration: bigint('lease_generation', { mode: 'number' })
+      .notNull()
+      .default(0),
     createdAt: bigint('created_at', { mode: 'number' }).notNull(),
     updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
   },
@@ -101,6 +104,9 @@ export const workflowSignalDeliveries = pgTable(
   {
     runId: text('run_id').notNull(),
     signalId: text('signal_id').notNull(),
+    envelope: jsonb('envelope'),
+    target: jsonb('target'),
+    consumedAt: bigint('consumed_at', { mode: 'number' }),
     createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   },
   (table) => [primaryKey({ columns: [table.runId, table.signalId] })],

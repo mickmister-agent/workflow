@@ -1,7 +1,7 @@
-import { PGlite } from '@electric-sql/pglite'
-import { drizzle } from 'drizzle-orm/pglite'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { PGlite } from '@electric-sql/pglite'
+import { drizzle } from 'drizzle-orm/pglite'
 import { describe, expect, test } from 'vitest'
 import {
   createDrizzlePostgresWorkflowStore,
@@ -39,6 +39,12 @@ describe('drizzle-postgres schema contract', () => {
         'utf8',
       ),
     )
+    expect(getDrizzlePostgresWorkflowStoreMigrations()[2]!.sql).toBe(
+      await readFile(
+        new URL('../migrations/0002_delivery_recovery.sql', import.meta.url),
+        'utf8',
+      ),
+    )
     expect(getDrizzlePostgresWorkflowStoreMigrations()).toEqual([
       {
         id: '0000_workflow_store',
@@ -51,6 +57,13 @@ describe('drizzle-postgres schema contract', () => {
         id: '0001_fair_timer_claims',
         name: 'Fair timer claims',
         order: 1,
+        statements: expect.any(Array),
+        sql: expect.any(String),
+      },
+      {
+        id: '0002_delivery_recovery',
+        name: 'Crash-safe delivery recovery',
+        order: 2,
         statements: expect.any(Array),
         sql: expect.any(String),
       },
@@ -157,6 +170,10 @@ describe('drizzle-postgres schema contract', () => {
     expect(result.rows).toEqual([
       {
         migration_id: '0000_workflow_store',
+        package_name: '@tanstack/workflow-store-drizzle-postgres',
+      },
+      {
+        migration_id: '0001_fair_timer_claims',
         package_name: '@tanstack/workflow-store-drizzle-postgres',
       },
       {

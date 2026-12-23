@@ -1,4 +1,5 @@
 import {
+  getDrizzlePostgresDeliveryRecoveryStatements,
   getDrizzlePostgresTimerFairnessStatements,
   getDrizzlePostgresWorkflowStoreSchemaStatements,
 } from './schema-contract'
@@ -13,7 +14,7 @@ export interface DrizzlePostgresWorkflowStoreMigration {
 }
 
 export const drizzlePostgresWorkflowStoreSchemaVersion =
-  '0001_fair_timer_claims'
+  '0002_delivery_recovery'
 
 export function getDrizzlePostgresWorkflowStoreMigrations(
   options?: DrizzlePostgresWorkflowStoreSchemaOptions,
@@ -34,6 +35,13 @@ export function getDrizzlePostgresWorkflowStoreMigrations(
       order: 1,
       statements: getDrizzlePostgresTimerFairnessStatements(options),
       sql: `${getDrizzlePostgresTimerFairnessStatements(options).join(';\n\n')};\n`,
+    },
+    {
+      id: '0002_delivery_recovery',
+      name: 'Crash-safe delivery recovery',
+      order: 2,
+      statements: getDrizzlePostgresDeliveryRecoveryStatements(options),
+      sql: `${getDrizzlePostgresDeliveryRecoveryStatements(options).join(';\n\n')};\n`,
     },
   ]
 }

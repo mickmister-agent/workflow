@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/workflow-store-drizzle-postgres",
-  "version": "0.0.6",
+  "version": "0.0.6-recovery.1",
   "description": "Drizzle/Postgres durable execution store for TanStack Workflow.",
   "author": "Tanner Linsley",
   "license": "MIT",
@@ -50,7 +50,8 @@
     "dist/",
     "migrations/",
     "src",
-    "SCHEMA_MIGRATIONS.md"
+    "SCHEMA_MIGRATIONS.md",
+    "DELIVERY_RECOVERY.md"
   ],
   "dependencies": {
     "@tanstack/workflow-core": "workspace:*",

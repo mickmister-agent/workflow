@@ -326,6 +326,27 @@ export function runWorkflowExecutionStoreContractTests(
         },
       })
 
+      if (store.loadPendingDelivery) {
+        await store.appendEvents({
+          runId: 'run-1',
+          expectedNextIndex: 0,
+          events: [
+            {
+              type: 'SIGNAL_AWAITED',
+              ts: 0,
+              stepId: 'wait',
+              name: 'approval-received',
+            },
+          ],
+        })
+        const state = (await store.loadRunState('run-1'))!
+        await store.saveRunState({
+          state: {
+            ...state,
+            waitingFor: { ...state.waitingFor!, stepId: 'wait' },
+          },
+        })
+      }
       const delivered = await store.deliverSignal({
         runId: 'run-1',
         delivery: {
@@ -347,7 +368,12 @@ export function runWorkflowExecutionStoreContractTests(
 
       expect(delivered).toMatchObject({
         kind: 'delivered',
-        run: { status: 'queued', waitingFor: undefined },
+        run: {
+          status: 'queued',
+          waitingFor: store.loadPendingDelivery
+            ? { signalName: 'approval-received', stepId: 'wait' }
+            : undefined,
+        },
       })
       expect(duplicate.kind).toBe('duplicate')
     })
@@ -396,6 +422,28 @@ export function runWorkflowExecutionStoreContractTests(
         },
       })
 
+      if (store.loadPendingDelivery) {
+        await store.appendEvents({
+          runId: 'run-1',
+          expectedNextIndex: 0,
+          events: [
+            {
+              type: 'APPROVAL_REQUESTED',
+              ts: 0,
+              stepId: 'review',
+              approvalId: 'approval-1',
+              title: 'Approve?',
+            },
+          ],
+        })
+        const state = (await store.loadRunState('run-1'))!
+        await store.saveRunState({
+          state: {
+            ...state,
+            pendingApproval: { ...state.pendingApproval!, stepId: 'review' },
+          },
+        })
+      }
       const delivered = await store.deliverApproval({
         runId: 'run-1',
         approval: {
@@ -415,7 +463,12 @@ export function runWorkflowExecutionStoreContractTests(
 
       expect(delivered).toMatchObject({
         kind: 'delivered',
-        run: { status: 'queued', pendingApproval: undefined },
+        run: {
+          status: 'queued',
+          pendingApproval: store.loadPendingDelivery
+            ? { approvalId: 'approval-1', stepId: 'review' }
+            : undefined,
+        },
       })
       expect(duplicate.kind).toBe('duplicate')
     })

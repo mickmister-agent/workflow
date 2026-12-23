@@ -5,6 +5,7 @@ import type {
   WorkflowTelemetry,
 } from '@tanstack/workflow-core'
 import type {
+  RunWriteFence,
   WorkflowRunStoreAdapter,
   WorkflowRunStoreAdapterStore,
 } from './types'
@@ -12,6 +13,7 @@ import type {
 export function createRunStoreAdapter(
   store: WorkflowRunStoreAdapterStore,
   telemetry?: WorkflowTelemetry,
+  fence?: RunWriteFence,
 ): WorkflowRunStoreAdapter {
   return {
     getRunState(runId) {
@@ -22,7 +24,7 @@ export function createRunStoreAdapter(
 
     setRunState(_runId: string, state: RunState) {
       return traceStoreOperation(telemetry, 'store.save_run_state', () =>
-        store.saveRunState({ state }),
+        store.saveRunState({ state, fence }),
       )
     },
 
@@ -40,6 +42,7 @@ export function createRunStoreAdapter(
       await traceStoreOperation(telemetry, 'store.append_events', () =>
         store.appendEvents({
           runId,
+          fence,
           expectedNextIndex,
           events: [event],
         }),

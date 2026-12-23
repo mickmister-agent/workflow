@@ -188,6 +188,20 @@ export function getDrizzlePostgresWorkflowStoreSchemaStatements(
   ].map(normalizeSqlStatement)
 }
 
+export function getDrizzlePostgresDeliveryRecoveryStatements(
+  options: DrizzlePostgresWorkflowStoreSchemaOptions = {},
+): Array<string> {
+  const tables = resolveDrizzlePostgresWorkflowStoreTables(options.tables)
+  const deliveries = qualifiedTableName(options.schema, tables.signalDeliveries)
+  return [
+    `alter table ${qualifiedTableName(options.schema, tables.runs)} add column if not exists lease_generation bigint not null default 0`,
+    `alter table ${deliveries} add column if not exists envelope jsonb`,
+    `alter table ${deliveries} add column if not exists target jsonb`,
+    `alter table ${deliveries} add column if not exists consumed_at bigint`,
+    `insert into ${qualifiedTableName(options.schema, tables.schemaMigrations)} (migration_id, package_name, package_version, applied_at) values ('0002_delivery_recovery', '@tanstack/workflow-store-drizzle-postgres', null, cast(extract(epoch from now()) * 1000 as bigint)) on conflict (migration_id) do nothing`,
+  ]
+}
+
 export function qualifiedTableName(schema: string | undefined, table: string) {
   return schema
     ? `${quoteIdent(schema)}.${quoteIdent(table)}`

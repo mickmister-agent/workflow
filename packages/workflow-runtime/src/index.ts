@@ -18,6 +18,8 @@ export type {
 } from '@tanstack/workflow-core'
 
 export type {
+  PendingRunDelivery,
+  RunWriteFence,
   AppendEventsArgs,
   AppendEventsResult,
   ClaimDueScheduleBucketsArgs,

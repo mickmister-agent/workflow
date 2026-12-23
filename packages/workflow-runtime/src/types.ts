@@ -28,6 +28,8 @@ export type WorkflowExecutionStatus = RunStatus | 'queued'
 export interface WorkflowLease {
   owner: LeaseOwner
   expiresAt: number
+  /** Store generation, when protected runtime writes are supported. */
+  generation?: number
 }
 
 export interface WorkflowExecution {
@@ -78,7 +80,18 @@ export interface ReadEventsArgs {
   fromIndex?: number
 }
 
+export interface RunWriteFence {
+  owner: LeaseOwner
+  generation: number
+}
+
+export interface PendingRunDelivery {
+  signalDelivery?: SignalDelivery
+  approval?: ApprovalResult
+}
+
 export interface AppendEventsArgs {
+  fence?: RunWriteFence
   runId: RunId
   expectedNextIndex: number
   events: ReadonlyArray<WorkflowEvent>
@@ -101,6 +114,8 @@ export type ClaimRunResult =
   | { kind: 'not-claimable'; run: WorkflowExecution }
 
 export interface HeartbeatRunLeaseArgs {
+  /** Exact claimed generation, when supported by the store. */
+  leaseGeneration?: number
   runId: RunId
   leaseOwner: LeaseOwner
   leaseMs: number
@@ -108,6 +123,7 @@ export interface HeartbeatRunLeaseArgs {
 }
 
 export interface ReleaseRunLeaseArgs {
+  leaseGeneration?: number
   runId: RunId
   leaseOwner: LeaseOwner
 }
@@ -135,6 +151,8 @@ export interface MarkRunErroredArgs {
 }
 
 export interface ScheduleTimerArgs {
+  /** Protect runtime timer publication with the same claim as core writes. */
+  fence?: RunWriteFence
   runId: RunId
   workflowId: WorkflowId
   workflowVersion?: WorkflowVersion
@@ -291,6 +309,7 @@ export interface RunTimeline {
 }
 
 export interface SaveRunStateArgs {
+  fence?: RunWriteFence
   state: RunState
 }
 
@@ -312,6 +331,10 @@ export interface WorkflowRunStoreAdapterStore {
 export type WorkflowRunStoreAdapter = RunStore
 
 export interface WorkflowExecutionStore extends WorkflowRunStoreAdapterStore {
+  /** Opt-in crash-safe admission and generation-protected runtime writes. */
+  loadPendingDelivery?: (
+    runId: RunId,
+  ) => Promise<PendingRunDelivery | undefined>
   createRun: (args: CreateRunArgs) => Promise<CreateRunResult>
   loadRun: (runId: RunId) => Promise<WorkflowExecution | undefined>
   loadExecution: (runId: RunId) => Promise<LoadedExecution | undefined>
