@@ -1,9 +1,9 @@
 # Maintained recovery package release
 
 The only release namespace is `mickmister-agent/workflow`, lightweight tag
-`recovery-0.0.6-recovery.1`. This is a GitHub Release of ordinary archives, not npm
-publication. Core stays 0.0.5; runtime/store are 0.0.4-recovery.1 and
-0.0.6-recovery.1. All three must come from one source commit.
+`recovery-0.0.6-recovery.2`. This is a GitHub Release of ordinary archives, not npm
+publication. Core stays 0.0.5; runtime/store are 0.0.4-recovery.2 and
+0.0.6-recovery.2. All three must come from one source commit.
 
 `workflow_dispatch` runs hosted qualification without a publication credential.
 A matching owned tag runs the same checks before a separate publication job.
@@ -64,8 +64,27 @@ Raw evidence must never become a build manifest or public artifact.
 
 Publication checks the live remote tag commit. Annotated tags are refused. It
 creates one draft, uploads each asset once, downloads and hashes every asset,
-then publishes and reads back. Never use `--clobber`, move a tag, or retry an
-uncertain write. A later run with an existing release reconciles read-only: only
+then publishes and reads back. Draft discovery uses the authenticated paginated
+release listing (exactly one matching tag), validates exact tag/source/name/draft
+and empty assets, and retains the release ID for subsequent REST reads. The
+published-by-tag REST endpoint is never used for draft discovery. Fixed stage
+labels identify failures without exposing subprocess output.
+
+`gh release download <tag>` and `gh release edit <tag> --draft=false` still rely
+on the CLI's authenticated draft resolution. Local CLI help documents tagged
+downloads and draft publication (including the edit example), but does not prove
+draft-download behavior on the hosted CLI. The controlled fake regression models
+these operations; actual hosted draft upload/download/edit and final immutable
+asset readback remain required. No local test is new native qualification.
+Run dependency-free tooling checks with Node 22.23.5 under `vd-disposable run`:
+`node --experimental-strip-types scripts/release-recovery.ts selftest`,
+`node --experimental-strip-types scripts/release-recovery.test.ts`, and
+`node --experimental-strip-types scripts/retain-recovery-evidence.test.ts`.
+
+Preserve failed draft 494078163 and tag `recovery-0.0.6-recovery.1` at source
+9033680964374376f2b2116bc0f369a742ddf972; do not replay their publication.
+Never use `--clobber`, move a tag, or retry an uncertain write. A later run with
+an existing release reconciles read-only: only
 an already-published exact complete match succeeds; incomplete/conflicting drafts
 fail closed and require investigation by the parent. The workflow cannot prevent
 an administrator changing repository objects outside this path. Enable GitHub

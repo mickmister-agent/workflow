@@ -7,11 +7,11 @@ import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 
 export const repository = 'mickmister-agent/workflow'
-export const tag = 'recovery-0.0.6-recovery.1'
+export const tag = 'recovery-0.0.6-recovery.2'
 export const packages = [
   ['workflow-core', '0.0.5'],
-  ['workflow-runtime', '0.0.4-recovery.1'],
-  ['workflow-store-drizzle-postgres', '0.0.6-recovery.1'],
+  ['workflow-runtime', '0.0.4-recovery.2'],
+  ['workflow-store-drizzle-postgres', '0.0.6-recovery.2'],
 ] as const
 export const digest = (b: string | Buffer) => createHash('sha256').update(b).digest('hex')
 export function run(cmd: string, args: string[], cwd = process.cwd()): string {
@@ -57,7 +57,7 @@ export function verify(directory: string, expectedSha: string) {
     assert.equal(packed.name, p.name)
     assert.equal(packed.version, p.version)
     const closure = Object.fromEntries(Object.entries(packed.dependencies ?? {}).filter(([name]) => name.startsWith('@tanstack/workflow-')))
-    const expected = i === 0 ? {} : i === 1 ? { '@tanstack/workflow-core': '0.0.5' } : { '@tanstack/workflow-core': '0.0.5', '@tanstack/workflow-runtime': '0.0.4-recovery.1' }
+    const expected = i === 0 ? {} : i === 1 ? { '@tanstack/workflow-core': '0.0.5' } : { '@tanstack/workflow-core': '0.0.5', '@tanstack/workflow-runtime': '0.0.4-recovery.2' }
     assert.deepEqual(closure, expected)
     assert.deepEqual(p.closure, expected)
     for (const [file, hash] of Object.entries(p.contents) as [string, string][]) {
@@ -97,9 +97,12 @@ function assemble(directory: string) {
   writeFileSync(join(directory, 'manifest.json'), JSON.stringify({ repository, source, tag, sourceFiles, packages: entries }, null, 2) + '\n')
   verify(directory, source)
 }
+let publicationStage = 'not-started'
 function publish(directory: string) {
+  publicationStage = 'source-guard'
   const source = guard()
   assert.equal(process.env.GITHUB_EVENT_NAME, 'push')
+  publicationStage = 'closure-verification'
   const manifest = verify(directory, source)
   const gh = (args: string[]) => run('gh', args)
   // Read remote tag and release identity before any mutation. Annotated tags are
@@ -109,14 +112,31 @@ function publish(directory: string) {
     assert.equal(remoteTag.object.type, 'commit')
     assert.equal(remoteTag.object.sha, source)
   }
+  publicationStage = 'initial-tag-verification'
   checkTag()
-  const releases = JSON.parse(gh(['api', '--paginate', '--slurp', `repos/${repository}/releases?per_page=100`])).flat()
-  let release = releases.find((r: any) => r.tag_name === tag)
-  const assets = ['manifest.json', ...manifest.packages.map((p: any) => p.archive)]
-  const checkRemote = (r: any, complete: boolean) => {
+  const matchingReleases = () => {
+    const releases = JSON.parse(gh(['api', '--paginate', '--slurp', `repos/${repository}/releases?per_page=100`])).flat()
+    const matches = releases.filter((r: any) => r.tag_name === tag)
+    assert(matches.length <= 1, 'Ambiguous release identity')
+    return matches
+  }
+  publicationStage = 'existing-release-discovery'
+  let release = matchingReleases()[0]
+  const checkIdentity = (r: any) => {
+    assert(Number.isSafeInteger(r.id) && r.id > 0)
     assert.equal(r.tag_name, tag)
     assert.equal(r.target_commitish, source)
     assert.equal(r.name, tag)
+  }
+  const readRelease = (id: number) => {
+    const r = JSON.parse(gh(['api', `repos/${repository}/releases/${id}`]))
+    assert.equal(r.id, id)
+    checkIdentity(r)
+    return r
+  }
+  const assets = ['manifest.json', ...manifest.packages.map((p: any) => p.archive)]
+  const checkRemote = (r: any, complete: boolean) => {
+    checkIdentity(r)
     const existing = JSON.parse(gh(['api', '--paginate', '--slurp', `repos/${repository}/releases/${r.id}/assets?per_page=100`])).flat()
     assert.equal(new Set(existing.map((a: any) => a.name)).size, existing.length)
     for (const a of existing) {
@@ -131,23 +151,44 @@ function publish(directory: string) {
   if (release) {
     // Existing effects are reconciled read-only, never resumed/replayed. An
     // incomplete draft requires investigation, not another automatic write.
-    checkRemote(release, true)
+    publicationStage = 'existing-release-reconciliation'
+    release = readRelease(release.id)
     assert.equal(release.draft, false, 'Existing draft: reconcile manually; no automatic publication')
+    checkRemote(release, true)
     console.log('Existing immutable release matches; no writes performed.')
     return
   }
+  publicationStage = 'draft-create'
   gh(['release', 'create', tag, '--repo', repository, '--verify-tag', '--target', source, '--title', tag, '--notes', `Maintained package closure from ${source}. Package qualification only; not hosted task graph or Pi restoration.`, '--draft'])
-  release = JSON.parse(gh(['api', `repos/${repository}/releases/tags/${tag}`]))
+  // Drafts are absent from REST's published-by-tag endpoint. Resolve exactly
+  // one match through the authenticated paginated listing, then retain its ID.
+  publicationStage = 'created-draft-discovery'
+  const created = matchingReleases()
+  assert.equal(created.length, 1)
+  checkIdentity(created[0])
+  assert.equal(created[0].draft, true)
+  release = readRelease(created[0].id)
   assert.equal(release.draft, true)
-  checkRemote(release, false)
+  assert.equal(checkRemote(release, false).length, 0, 'New draft must be empty')
   // Each write is attempted once. Any error stops, including uncertain effects.
-  for (const name of assets) gh(['release', 'upload', tag, join(directory, name), '--repo', repository])
+  for (const [index, name] of assets.entries()) {
+    publicationStage = `asset-upload-${index + 1}`
+    gh(['release', 'upload', tag, join(directory, name), '--repo', repository])
+  }
+  publicationStage = 'draft-download-verification'
+  release = readRelease(release.id)
+  assert.equal(release.draft, true)
   checkRemote(release, true)
+  publicationStage = 'prepublish-tag-verification'
   checkTag()
+  publicationStage = 'draft-publish'
   gh(['release', 'edit', tag, '--repo', repository, '--draft=false'])
-  const published = JSON.parse(gh(['api', `repos/${repository}/releases/tags/${tag}`]))
+  publicationStage = 'published-identity-verification'
+  const published = readRelease(release.id)
   assert.equal(published.draft, false)
+  publicationStage = 'published-tag-verification'
   checkTag()
+  publicationStage = 'published-download-verification'
   checkRemote(published, true)
   console.log('Published and downloaded exact source-bound package closure.')
 }
@@ -236,7 +277,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     else throw new Error('Unknown operation')
   } catch {
     // Subprocess output can contain private DB/test details. Never echo it.
-    console.error('Recovery release operation failed; inspect runner-private evidence and reconcile any uncertain write read-only.')
+    console.error(`Recovery release operation failed (stage: ${publicationStage}); inspect runner-private evidence and reconcile any uncertain write read-only.`)
     process.exitCode = 1
   }
 }
