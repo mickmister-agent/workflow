@@ -13,7 +13,7 @@ import { createDrizzlePostgresWorkflowStore } from '@tanstack/workflow-store-dri
 
 const [mode, kind, boundary] = process.argv.slice(2)
 const consumer = realpathSync(process.cwd())
-const versions = { 'workflow-core': '0.0.5', 'workflow-runtime': '0.0.4-recovery.2', 'workflow-store-drizzle-postgres': '0.0.6-recovery.2' }
+const versions = { 'workflow-core': '0.0.5', 'workflow-runtime': '0.0.4-recovery.3', 'workflow-store-drizzle-postgres': '0.0.6-recovery.3' }
 for (const [name, version] of Object.entries(versions)) {
   const entry = realpathSync(fileURLToPath(import.meta.resolve(`@tanstack/${name}`)))
   assert(entry.startsWith(consumer + '/node_modules/'))

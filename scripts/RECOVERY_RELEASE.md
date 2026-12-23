@@ -1,9 +1,9 @@
 # Maintained recovery package release
 
 The only release namespace is `mickmister-agent/workflow`, lightweight tag
-`recovery-0.0.6-recovery.2`. This is a GitHub Release of ordinary archives, not npm
-publication. Core stays 0.0.5; runtime/store are 0.0.4-recovery.2 and
-0.0.6-recovery.2. All three must come from one source commit.
+`recovery-0.0.6-recovery.3`. This is a GitHub Release of ordinary archives, not npm
+publication. Core stays 0.0.5; runtime/store are 0.0.4-recovery.3 and
+0.0.6-recovery.3. All three must come from one source commit.
 
 `workflow_dispatch` runs hosted qualification without a publication credential.
 A matching owned tag runs the same checks before a separate publication job.
@@ -64,11 +64,16 @@ Raw evidence must never become a build manifest or public artifact.
 
 Publication checks the live remote tag commit. Annotated tags are refused. It
 creates one draft, uploads each asset once, downloads and hashes every asset,
-then publishes and reads back. Draft discovery uses the authenticated paginated
-release listing (exactly one matching tag), validates exact tag/source/name/draft
-and empty assets, and retains the release ID for subsequent REST reads. The
-published-by-tag REST endpoint is never used for draft discovery. Fixed stage
-labels identify failures without exposing subprocess output.
+then publishes and reads back. Initial authenticated paginated listing is only
+for read-only reconciliation. One `gh api --method POST` creates the draft with
+raw string fields tag_name/target_commitish/name/body and typed boolean draft=true.
+Its JSON response supplies the authoritative positive safe integer ID; exact
+tag/source/name, draft=true and empty assets are required before by-ID readback
+and separate empty-asset verification. No after-create listing or by-tag REST
+lookup is used. The retained ID binds subsequent REST reads. Distinct fixed stages
+`create-response-validation`, `created-ID-readback` and
+`created-assets-verification` expose no subprocess output or raw response. Only
+a validated compact release-ID receipt is printed.
 
 `gh release download <tag>` and `gh release edit <tag> --draft=false` still rely
 on the CLI's authenticated draft resolution. Local CLI help documents tagged
@@ -82,7 +87,13 @@ Run dependency-free tooling checks with Node 22.23.5 under `vd-disposable run`:
 `node --experimental-strip-types scripts/retain-recovery-evidence.test.ts`.
 
 Preserve failed draft 494078163 and tag `recovery-0.0.6-recovery.1` at source
-9033680964374376f2b2116bc0f369a742ddf972; do not replay their publication.
+9033680964374376f2b2116bc0f369a742ddf972. Also preserve empty draft 494092999
+and tag `recovery-0.0.6-recovery.2` at source
+797c1d574a086d217d7a9aca6f203d8f6b14da48. The second run stopped at the broad
+created-draft-discovery stage; the exact failed read/assert is unknown, not
+explained by the earlier by-tag defect. Do not replay either publication.
+The fresh correction still requires hosted/native qualification, private readback
+and actual immutable publication proof; local synthetic tests do not supply it.
 Never use `--clobber`, move a tag, or retry an uncertain write. A later run with
 an existing release reconciles read-only: only
 an already-published exact complete match succeeds; incomplete/conflicting drafts

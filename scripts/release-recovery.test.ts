@@ -47,7 +47,8 @@ function fakeGh() {
   const reply = (v: any) => { save(); console.log(JSON.stringify(v)) }
   const fail = () => { save(); console.error('PRIVATE-ERROR-SENTINEL'); process.exit(1) }
   s.calls.push(a)
-  if (a[0] === 'api') {
+  const creating = a[0] === 'api' && a[1] === '--method' && a[2] === 'POST'
+  if (a[0] === 'api' && !creating) {
     const endpoint = a.at(-1)
     if (endpoint.includes('/git/ref/')) return reply({ object: { type: 'commit', sha: c.source } })
     if (endpoint.includes('/releases/tags/')) {
@@ -56,11 +57,23 @@ function fakeGh() {
       return reply(s.release)
     }
     if (endpoint.endsWith('/releases?per_page=100')) return reply([[], s.release ? [s.release, ...(s.duplicate ? [s.release] : [])] : []])
-    if (endpoint.endsWith('/releases/73/assets?per_page=100')) return reply(s.assets.map((name: string) => ({ name })))
-    if (endpoint.endsWith('/releases/73')) return reply(s.release)
+    if (endpoint.endsWith('/releases/73/assets?per_page=100')) {
+      if (s.assetsReadFailure) return fail()
+      return reply(s.assets.map((name: string) => ({ name })))
+    }
+    if (endpoint.endsWith('/releases/73')) {
+      if (s.readFailure) return fail()
+      if (s.readWrongID) return reply({ ...s.release, id: 74 })
+      if (s.readWrongSource) return reply({ ...s.release, target_commitish: '2'.repeat(40) })
+      if (s.readWrongTag) return reply({ ...s.release, tag_name: 'wrong-tag' })
+      if (s.readWrongName) return reply({ ...s.release, name: 'wrong-name' })
+      if (s.readPublished) return reply({ ...s.release, draft: false })
+      if (s.readAssets) return reply({ ...s.release, assets: [{ name: c.assets[0] }] })
+      return reply(s.release)
+    }
     return fail()
   }
-  const op = a[1]
+  const op = creating ? 'create' : a[1]
   if (op === 'download') {
     const name = a[a.indexOf('--pattern') + 1]
     if (!s.assets.includes(name)) return fail()
@@ -71,13 +84,17 @@ function fakeGh() {
   s.effects.push(op)
   if (op === 'create') {
     if (s.release) return fail()
-    s.release = { id: 73, tag_name: c.tag, target_commitish: c.source, name: c.tag, draft: true }
+    s.release = { id: 73, tag_name: c.tag, target_commitish: c.source, name: c.tag, draft: true, assets: [] }
     if (s.createdConflict) s.release.target_commitish = '2'.repeat(40)
     if (s.createdWrongTag) s.release.tag_name = 'wrong-tag'
     if (s.createdWrongName) s.release.name = 'wrong-name'
-    if (s.createdMissing) s.release = null
     if (s.createdPublished) s.release.draft = false
-    if (s.createdAssets) s.assets = [c.assets[0]]
+    if (s.createdDraftString) s.release.draft = 'true'
+    if (s.createdAssets) s.release.assets = [{ name: c.assets[0] }]
+    if (s.createdRemoteAssets) s.assets = [c.assets[0]]
+    if (s.createdMissingAssets) delete s.release.assets
+    if ('createdID' in s) s.release.id = s.createdID
+    if (s.createdMissing) s.release = null
   } else if (op === 'upload') {
     const name = path.basename(a[3])
     if (s.assets.includes(name) || a.includes('--clobber')) return fail()
@@ -88,7 +105,8 @@ function fakeGh() {
   } else return fail()
   save()
   if (s.uncertain === op) return fail() // Applied effect, acknowledgement lost.
-  return reply(null)
+  if (creating && s.createdMalformed) { save(); console.log('not-json'); return }
+  return reply(creating ? s.release : null)
 }
 writeFileSync(join(bin, 'gh'), `#!${process.execPath}\n(${fakeGh.toString()})();`, { mode: 0o755 })
 const published = { id: 73, tag_name: tag, target_commitish: source, name: tag, draft: false }
@@ -98,18 +116,37 @@ function scenario(options: any, ok: boolean, effects: string[], stage?: string) 
     encoding: 'utf8', env: { PATH: bin, TMPDIR: root, FAKE_CONFIG: config, FAKE_STATE: statePath, GITHUB_REPOSITORY: repository, GITHUB_SHA: source, GITHUB_EVENT_NAME: 'push', GITHUB_REF: `refs/tags/${tag}` },
   })
   assert.equal(result.status, ok ? 0 : 1, result.stderr)
-  assert(!result.stderr.includes('PRIVATE-ERROR-SENTINEL'))
+  assert(!`${result.stdout}${result.stderr}`.includes('PRIVATE-ERROR-SENTINEL'))
+  assert(!`${result.stdout}${result.stderr}`.includes('target_commitish'))
   if (stage) assert(result.stderr.includes(`stage: ${stage}`))
   const state = JSON.parse(readFileSync(statePath, 'utf8'))
   assert.deepEqual(state.effects, effects)
   assert.equal(state.byTag, 0)
+  const listings = state.calls.filter((a: string[]) => a.includes(`repos/${repository}/releases?per_page=100`))
+  assert.equal(listings.length, 1, 'Only initial reconciliation may list releases')
+  assert.deepEqual(listings[0], ['api', '--paginate', '--slurp', `repos/${repository}/releases?per_page=100`])
+  assert(!state.calls.some((a: string[]) => a[0] === 'release' && a[1] === 'create'))
+  const posts = state.calls.filter((a: string[]) => a.includes('POST'))
+  assert.equal(posts.length, effects.includes('create') ? 1 : 0)
+  if (posts.length) {
+    const postIndex = state.calls.indexOf(posts[0])
+    assert(state.calls.indexOf(listings[0]) < postIndex)
+    assert(state.calls.findIndex((a: string[]) => a.includes(`repos/${repository}/git/ref/tags/${tag}`)) < postIndex)
+  }
+  for (const post of posts) assert.deepEqual(post, ['api', '--method', 'POST', `repos/${repository}/releases`,
+    '--raw-field', `tag_name=${tag}`, '--raw-field', `target_commitish=${source}`,
+    '--raw-field', `name=${tag}`,
+    '--raw-field', `body=Maintained package closure from ${source}. Package qualification only; not hosted task graph or Pi restoration.`,
+    '--field', 'draft=true']) // gh raw-field strings vs typed field boolean.
   return state
 }
 const effects = ['create', ...assets.map(() => 'upload'), 'edit']
 const fresh = scenario({}, true, effects)
 assert.equal(fresh.release.draft, false)
 assert.deepEqual(fresh.assets, assets)
-assert.deepEqual(fresh.calls.filter((a: string[]) => a[0] === 'release').map((a: string[]) => a[1]), ['create', ...assets.map(() => 'upload'), ...assets.map(() => 'download'), 'edit', ...assets.map(() => 'download')])
+assert.deepEqual(fresh.calls.filter((a: string[]) => a[0] === 'release').map((a: string[]) => a[1]), [...assets.map(() => 'upload'), ...assets.map(() => 'download'), 'edit', ...assets.map(() => 'download')])
+assert.equal(fresh.calls.filter((a: string[]) => a.includes(`repos/${repository}/releases/73`)).length, 3)
+assert(fresh.calls.findIndex((a: string[]) => a.includes('POST')) < fresh.calls.findIndex((a: string[]) => a.includes(`repos/${repository}/releases/73`)))
 scenario({ release: published, assets }, true, [])
 for (const field of ['target_commitish', 'name']) scenario({ release: { ...published, [field]: 'conflict' }, assets }, false, [], 'existing-release-reconciliation')
 scenario({ release: published, assets: assets.slice(1) }, false, [])
@@ -118,10 +155,14 @@ scenario({ release: published, assets: [...assets, assets[0]] }, false, [])
 scenario({ release: published, assets: [...assets, 'unexpected'] }, false, [])
 scenario({ release: published, assets, corrupt: true }, false, [])
 scenario({ release: published, assets, duplicate: true }, false, [], 'existing-release-discovery')
-for (const option of ['createdConflict', 'createdWrongTag', 'createdWrongName', 'createdMissing', 'createdPublished', 'createdAssets']) scenario({ [option]: true }, false, ['create'], 'created-draft-discovery')
+for (const option of ['createdConflict', 'createdWrongTag', 'createdWrongName', 'createdMissing', 'createdPublished', 'createdDraftString', 'createdAssets', 'createdMissingAssets', 'createdMalformed']) scenario({ [option]: true }, false, ['create'], 'create-response-validation')
+for (const createdID of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '73', null]) scenario({ createdID }, false, ['create'], 'create-response-validation')
+for (const option of ['readFailure', 'readWrongID', 'readWrongSource', 'readWrongTag', 'readWrongName', 'readPublished']) scenario({ [option]: true }, false, ['create'], 'created-ID-readback')
+for (const option of ['readAssets', 'assetsReadFailure', 'createdRemoteAssets']) scenario({ [option]: true }, false, ['create'], 'created-assets-verification')
+scenario({ release: published, assets, readFailure: true }, false, [], 'existing-release-reconciliation')
 for (const [op, expected, stage] of [
   ['create', ['create'], 'draft-create'],
   ['upload', ['create', 'upload'], 'asset-upload-1'],
   ['edit', effects, 'draft-publish'],
 ] as const) scenario({ uncertain: op }, false, [...expected], stage)
-console.log('Publication regression passed: fresh draft/list/by-ID, verified downloads/publish, read-only reconciliation, conflict/incomplete/draft refusals, uncertain-effect stop without replay. Synthetic tooling proof only.')
+console.log('Publication regression passed: authoritative POST fields/types/ID, initial-only listing/by-ID, verified downloads/publish, read-only reconciliation, conflict/incomplete/draft refusals, uncertain-effect stop without replay. Synthetic tooling proof only.')

@@ -7,11 +7,11 @@ import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 
 export const repository = 'mickmister-agent/workflow'
-export const tag = 'recovery-0.0.6-recovery.2'
+export const tag = 'recovery-0.0.6-recovery.3'
 export const packages = [
   ['workflow-core', '0.0.5'],
-  ['workflow-runtime', '0.0.4-recovery.2'],
-  ['workflow-store-drizzle-postgres', '0.0.6-recovery.2'],
+  ['workflow-runtime', '0.0.4-recovery.3'],
+  ['workflow-store-drizzle-postgres', '0.0.6-recovery.3'],
 ] as const
 export const digest = (b: string | Buffer) => createHash('sha256').update(b).digest('hex')
 export function run(cmd: string, args: string[], cwd = process.cwd()): string {
@@ -57,7 +57,7 @@ export function verify(directory: string, expectedSha: string) {
     assert.equal(packed.name, p.name)
     assert.equal(packed.version, p.version)
     const closure = Object.fromEntries(Object.entries(packed.dependencies ?? {}).filter(([name]) => name.startsWith('@tanstack/workflow-')))
-    const expected = i === 0 ? {} : i === 1 ? { '@tanstack/workflow-core': '0.0.5' } : { '@tanstack/workflow-core': '0.0.5', '@tanstack/workflow-runtime': '0.0.4-recovery.2' }
+    const expected = i === 0 ? {} : i === 1 ? { '@tanstack/workflow-core': '0.0.5' } : { '@tanstack/workflow-core': '0.0.5', '@tanstack/workflow-runtime': '0.0.4-recovery.3' }
     assert.deepEqual(closure, expected)
     assert.deepEqual(p.closure, expected)
     for (const [file, hash] of Object.entries(p.contents) as [string, string][]) {
@@ -159,16 +159,24 @@ function publish(directory: string) {
     return
   }
   publicationStage = 'draft-create'
-  gh(['release', 'create', tag, '--repo', repository, '--verify-tag', '--target', source, '--title', tag, '--notes', `Maintained package closure from ${source}. Package qualification only; not hosted task graph or Pi restoration.`, '--draft'])
-  // Drafts are absent from REST's published-by-tag endpoint. Resolve exactly
-  // one match through the authenticated paginated listing, then retain its ID.
-  publicationStage = 'created-draft-discovery'
-  const created = matchingReleases()
-  assert.equal(created.length, 1)
-  checkIdentity(created[0])
-  assert.equal(created[0].draft, true)
-  release = readRelease(created[0].id)
+  const response = gh(['api', '--method', 'POST', `repos/${repository}/releases`,
+    '--raw-field', `tag_name=${tag}`, '--raw-field', `target_commitish=${source}`,
+    '--raw-field', `name=${tag}`,
+    '--raw-field', `body=Maintained package closure from ${source}. Package qualification only; not hosted task graph or Pi restoration.`,
+    '--field', 'draft=true'])
+  // The create response is authoritative. Never rediscover a successful or
+  // uncertain create through a listing or the published-by-tag endpoint.
+  publicationStage = 'create-response-validation'
+  const created = JSON.parse(response)
+  checkIdentity(created)
+  assert.equal(created.draft, true)
+  assert.deepEqual(created.assets, [], 'New draft must be empty')
+  console.log(`Created release ID: ${created.id}`)
+  publicationStage = 'created-ID-readback'
+  release = readRelease(created.id)
   assert.equal(release.draft, true)
+  publicationStage = 'created-assets-verification'
+  assert.deepEqual(release.assets, [], 'New draft must be empty')
   assert.equal(checkRemote(release, false).length, 0, 'New draft must be empty')
   // Each write is attempted once. Any error stops, including uncertain effects.
   for (const [index, name] of assets.entries()) {
