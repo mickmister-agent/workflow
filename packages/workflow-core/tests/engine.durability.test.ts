@@ -20,6 +20,90 @@ import {
 } from './test-utils'
 
 describe('engine durability', () => {
+  it.each(['propagated', 'caught', 'replaced', 'aborted'])(
+    'does not terminalize a %s storage rejection after a successful effect',
+    async (mode) => {
+      const store = inMemoryRunStore()
+      const append = store.appendEvent
+      let interrupt = true
+      let calls = 0
+      let laterCalls = 0
+      const abort = new AbortController()
+      store.appendEvent = async (id, index, event) => {
+        if (interrupt && event.type === 'STEP_FINISHED') {
+          if (mode === 'aborted') abort.abort()
+          throw new Error('storage unavailable')
+        }
+        return append(id, index, event)
+      }
+      const workflow = createWorkflow({ id: 'storage' }).handler(
+        async (ctx) => {
+          try {
+            return await ctx.step('effect', () => ++calls)
+          } catch (error) {
+            if (mode === 'caught') {
+              // A swallowed storage rejection must not start another effect.
+              await ctx.step('later', () => ++laterCalls).catch(() => undefined)
+              return 'fallback'
+            }
+            if (mode === 'replaced') throw new Error('application wrapper')
+            throw error
+          }
+        },
+      )
+      const events = await collect(
+        runWorkflow({
+          workflow,
+          input: {},
+          runId: 'storage',
+          runStore: store,
+          signal: abort.signal,
+        }),
+      )
+      expect(
+        events.some(
+          (e) => e.type === 'RUN_ERRORED' || e.type === 'RUN_FINISHED',
+        ),
+      ).toBe(false)
+      expect((await store.getRunState('storage'))?.status).toBe('running')
+      expect(await store.getEvents('storage')).toEqual([])
+      expect(laterCalls).toBe(0)
+      interrupt = false
+      const recovered = await collect(
+        runWorkflow({
+          workflow,
+          runId: 'storage',
+          recover: true,
+          runStore: store,
+        }),
+      )
+      expect(recovered.some((e) => e.type === 'RUN_FINISHED')).toBe(true)
+      expect(calls).toBe(2) // missing checkpoint permits replay, not exactly-once effects
+    },
+  )
+
+  it('does not save an application error when pause state storage fails', async () => {
+    const store = inMemoryRunStore()
+    const save = store.setRunState
+    store.setRunState = async (id, state) => {
+      if (state.status === 'paused') throw new Error('pause write unavailable')
+      return save(id, state)
+    }
+    const workflow = createWorkflow({ id: 'pause-storage' }).handler((ctx) =>
+      ctx.waitForEvent('go'),
+    )
+    const events = await collect(
+      runWorkflow({
+        workflow,
+        input: {},
+        runId: 'pause-storage',
+        runStore: store,
+      }),
+    )
+    expect(events.some((e) => e.type === 'RUN_ERRORED')).toBe(false)
+    expect((await store.getRunState('pause-storage'))?.status).toBe('running')
+  })
+
   it('recovers an interrupted running execution from checkpoints', async () => {
     let firstExecutions = 0
     let secondExecutions = 0

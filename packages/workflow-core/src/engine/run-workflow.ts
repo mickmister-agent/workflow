@@ -444,7 +444,32 @@ interface DriveHandlerArgs {
 
 async function driveHandler(args: DriveHandlerArgs): Promise<void> {
   const { options, runId, state, history, abortController } = args
-  const { workflow, runStore, emit } = options
+  const { workflow, emit } = options
+  // Storage rejection is an interrupted drive, not an application exception.
+  // Latch it even if user middleware/handlers catch the primitive's rejection:
+  // no later fallback or success save may overwrite durable authority.
+  const storage: { interrupted: boolean; error?: unknown } = {
+    interrupted: false,
+  }
+  const guard = async <T>(operation: () => Promise<T>): Promise<T> => {
+    if (storage.interrupted) throw storage.error
+    try {
+      return await operation()
+    } catch (error) {
+      storage.interrupted = true
+      storage.error = error
+      throw error
+    }
+  }
+  const backingStore = options.runStore
+  const runStore: RunStore = {
+    ...backingStore,
+    getRunState: (id) => guard(() => backingStore.getRunState(id)),
+    setRunState: (id, value) =>
+      guard(() => backingStore.setRunState(id, value)),
+    appendEvent: (id, index, event) =>
+      guard(() => backingStore.appendEvent(id, index, event)),
+  }
 
   // Per-run mutable engine state passed to every primitive call.
   const engine: EngineRuntime = {
@@ -486,7 +511,10 @@ async function driveHandler(args: DriveHandlerArgs): Promise<void> {
       yield: (opts) => engineYield(engine, opts),
     },
 
-    step: (id, fn, opts) => engineStep(engine, id, fn, opts),
+    step: (id, fn, opts) =>
+      storage.interrupted
+        ? Promise.reject(storage.error)
+        : engineStep(engine, id, fn, opts),
     sleep: (ms, opts) => engineSleep(engine, ms, opts),
     sleepUntil: (ts, opts) => engineSleepUntil(engine, ts, opts),
     waitForEvent: (name, opts) => engineWaitForEvent(engine, name, opts),
@@ -519,11 +547,12 @@ async function driveHandler(args: DriveHandlerArgs): Promise<void> {
     )
     // A handler can accidentally catch the internal pause sentinel. The pause
     // was already persisted, so it must still win over a normal handler return.
-    if (engine.paused) return
+    if (engine.paused || storage.interrupted) return
     output = validateWorkflowOutput(workflow, output)
     // Flush any final state delta.
     flushStateDelta(engine)
   } catch (err) {
+    if (storage.interrupted) return
     flushStateDelta(engine)
 
     if (engine.paused) {

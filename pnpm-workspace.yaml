@@ -11,6 +11,7 @@ packages:
   - 'packages/workflow-runtime'
   - 'packages/workflow-store-cloudflare-d1'
   - 'packages/workflow-store-drizzle-postgres'
+  - 'packages/workflow-store-s3'
   - 'packages/workflow-vercel'
 onlyBuiltDependencies:
   - esbuild
