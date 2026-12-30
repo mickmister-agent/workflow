@@ -7,12 +7,22 @@ import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 
 export const repository = 'mickmister-agent/workflow'
-export const tag = 'recovery-0.0.6-recovery.3'
+export const tag = 'recovery-0.0.6-recovery.4'
 export const packages = [
-  ['workflow-core', '0.0.5'],
-  ['workflow-runtime', '0.0.4-recovery.3'],
-  ['workflow-store-drizzle-postgres', '0.0.6-recovery.3'],
+  ['workflow-core', '0.0.5-recovery.4'],
+  ['workflow-runtime', '0.0.4-recovery.4'],
+  ['workflow-store-drizzle-postgres', '0.0.6-recovery.4'],
+  ['workflow-store-s3', '0.0.1-recovery.4'],
 ] as const
+// Both adapters depend on core/runtime, never on each other.
+export const closureFor = (index: number) => Object.fromEntries(packages.slice(0, Math.min(index, 2)).map(([p, v]) => [`@tanstack/${p}`, v]))
+export function contentFiles(folder: string): string[] {
+  const pkg = json(`packages/${folder}/package.json`)
+  const includes = [...pkg.files, 'README.md', 'LICENSE'] as string[]
+  return run('git', ['ls-files', '-z', `packages/${folder}/`]).split('\0').filter(file => file.startsWith(`packages/${folder}/`))
+    .map(file => file.slice(`packages/${folder}/`.length))
+    .filter(file => includes.some(entry => file === entry || file.startsWith(entry.replace(/\/$/, '') + '/'))).sort()
+}
 export const digest = (b: string | Buffer) => createHash('sha256').update(b).digest('hex')
 export function run(cmd: string, args: string[], cwd = process.cwd()): string {
   return execFileSync(cmd, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 })
@@ -45,7 +55,7 @@ export function verify(directory: string, expectedSha: string) {
     assert.equal(digest(readFileSync(file)), hash)
   }
   assert.deepEqual(manifest.packages.map((p: any) => [p.name, p.version]), packages.map(([p, v]) => [`@tanstack/${p}`, v]))
-  assert.equal(manifest.packages.length, 3)
+  assert.equal(manifest.packages.length, packages.length)
   for (const [i, p] of manifest.packages.entries()) {
     assert.equal(p.archive, `${packages[i][0]}-${p.version}.tgz`)
     const bytes = readFileSync(join(directory, p.archive))
@@ -57,7 +67,7 @@ export function verify(directory: string, expectedSha: string) {
     assert.equal(packed.name, p.name)
     assert.equal(packed.version, p.version)
     const closure = Object.fromEntries(Object.entries(packed.dependencies ?? {}).filter(([name]) => name.startsWith('@tanstack/workflow-')))
-    const expected = i === 0 ? {} : i === 1 ? { '@tanstack/workflow-core': '0.0.5' } : { '@tanstack/workflow-core': '0.0.5', '@tanstack/workflow-runtime': '0.0.4-recovery.3' }
+    const expected = closureFor(i)
     assert.deepEqual(closure, expected)
     assert.deepEqual(p.closure, expected)
     for (const [file, hash] of Object.entries(p.contents) as [string, string][]) {
@@ -65,9 +75,7 @@ export function verify(directory: string, expectedSha: string) {
       assert.equal(packagedHash, hash)
       assert.equal(packagedHash, manifest.sourceFiles[`packages/${packages[i][0]}/${file}`], 'Packaged content differs from verified source')
     }
-    if (i === 2) {
-      assert.deepEqual(Object.keys(p.contents).sort(), ['DELIVERY_RECOVERY.md', 'SCHEMA_MIGRATIONS.md', 'migrations/0000_workflow_store.sql', 'migrations/0001_fair_timer_claims.sql', 'migrations/0002_delivery_recovery.sql'].sort())
-    } else assert.deepEqual(p.contents, {})
+    assert.deepEqual(Object.keys(p.contents).sort(), contentFiles(packages[i][0]))
   }
   assert.deepEqual(readdirSync(directory).sort(), ['manifest.json', ...manifest.packages.map((p: any) => p.archive)].sort())
   return manifest
@@ -87,10 +95,10 @@ function assemble(directory: string) {
     renameSync(join(directory, produced[0]), join(directory, archive))
     const bytes = readFileSync(join(directory, archive))
     const contents: Record<string, string> = {}
-    if (i === 2) for (const file of ['migrations/0000_workflow_store.sql', 'migrations/0001_fair_timer_claims.sql', 'migrations/0002_delivery_recovery.sql', 'DELIVERY_RECOVERY.md', 'SCHEMA_MIGRATIONS.md']) {
+    for (const file of contentFiles(folder)) {
       contents[file] = digest(readFileSync(`packages/${folder}/${file}`))
     }
-    const closure = Object.fromEntries(packages.slice(0, i).map(([p, v]) => [`@tanstack/${p}`, v]))
+    const closure = closureFor(i)
     return { name: pkg.name, version, archive, sha256: digest(bytes), integrity: `sha256-${createHash('sha256').update(bytes).digest('base64')}`, closure, contents }
   })
   const sourceFiles = Object.fromEntries(run('git', ['ls-files', '-z']).split('\0').filter(Boolean).map(file => [file, digest(readFileSync(file))]))
@@ -205,17 +213,22 @@ function selftest() {
   const root = mkdtempSync(join(tmpdir(), 'recovery-selftest-'))
   writeFileSync(join(root, 'manifest.json'), JSON.stringify({ repository: 'wrong' }))
   assert.throws(() => verify(root, '0'.repeat(40)))
-  assert.throws(() => guard()) // No hosted identity is supplied in local selftest.
+  const originalRepository = process.env.GITHUB_REPOSITORY
+  process.env.GITHUB_REPOSITORY = 'invalid/selftest'
+  try { assert.throws(() => guard()) } finally {
+    if (originalRepository === undefined) delete process.env.GITHUB_REPOSITORY
+    else process.env.GITHUB_REPOSITORY = originalRepository
+  }
   const output = join(root, 'artifacts')
   mkdirSync(output)
   const entries = packages.map(([folder, version], i) => {
     const staging = join(root, folder)
     mkdirSync(join(staging, 'package', 'dist'), { recursive: true })
     writeFileSync(join(staging, 'package', 'dist', 'index.js'), 'export {}\n')
-    const closure = Object.fromEntries(packages.slice(0, i).map(([p, v]) => [`@tanstack/${p}`, v]))
+    const closure = closureFor(i)
     writeFileSync(join(staging, 'package', 'package.json'), JSON.stringify({ name: `@tanstack/${folder}`, version, dependencies: closure }))
     const contents: Record<string, string> = {}
-    if (i === 2) for (const file of ['migrations/0000_workflow_store.sql', 'migrations/0001_fair_timer_claims.sql', 'migrations/0002_delivery_recovery.sql', 'DELIVERY_RECOVERY.md', 'SCHEMA_MIGRATIONS.md']) {
+    for (const file of contentFiles(folder)) {
       mkdirSync(dirname(join(staging, 'package', file)), { recursive: true })
       writeFileSync(join(staging, 'package', file), readFileSync(`packages/${folder}/${file}`))
       contents[file] = digest(readFileSync(join(staging, 'package', file)))
@@ -243,6 +256,39 @@ function selftest() {
   entries[2].contents[sql] = sourceFiles[`packages/workflow-store-drizzle-postgres/${sql}`]
   save()
   verify(output, source)
+  // Reject self-consistent S3 code tampering, missing harness/docs, and an
+  // accidental adapter-to-adapter dependency even with recomputed digests.
+  const s3 = entries[3]
+  const s3Root = join(root, 'workflow-store-s3', 'package')
+  const s3Archive = join(output, s3.archive)
+  const repackS3 = () => {
+    run('tar', ['-czf', s3Archive, '-C', join(root, 'workflow-store-s3'), 'package'])
+    const bytes = readFileSync(s3Archive)
+    s3.sha256 = digest(bytes)
+    s3.integrity = `sha256-${createHash('sha256').update(bytes).digest('base64')}`
+    save()
+  }
+  writeFileSync(join(s3Root, 'src/index.ts'), '// changed code\n')
+  s3.contents['src/index.ts'] = digest('// changed code\n')
+  repackS3()
+  assert.throws(() => verify(output, source), /Packaged content differs from verified source/)
+  writeFileSync(join(s3Root, 'src/index.ts'), readFileSync('packages/workflow-store-s3/src/index.ts'))
+  s3.contents['src/index.ts'] = sourceFiles['packages/workflow-store-s3/src/index.ts']
+  delete s3.contents['QUALIFICATION.md']
+  repackS3()
+  assert.throws(() => verify(output, source))
+  s3.contents['QUALIFICATION.md'] = sourceFiles['packages/workflow-store-s3/QUALIFICATION.md']
+  const s3Package = join(s3Root, 'package.json')
+  const s3Metadata = readFileSync(s3Package, 'utf8')
+  const extraDependency = JSON.parse(s3Metadata)
+  extraDependency.dependencies['@tanstack/workflow-store-drizzle-postgres'] = packages[2][1]
+  writeFileSync(s3Package, JSON.stringify(extraDependency))
+  repackS3()
+  assert.throws(() => verify(output, source))
+  writeFileSync(s3Package, s3Metadata)
+  repackS3()
+  verify(output, source)
+  console.log('S3 source tamper, missing qualification document and extraneous adapter dependency rejected.')
   // Adversarial fixture: changed SQL AND matching contents/archive digests,
   // but the independently verified committed source remains unchanged.
   writeFileSync(join(root, 'workflow-store-drizzle-postgres', 'package', sql), 'NOT THE COMMITTED SOURCE\n')

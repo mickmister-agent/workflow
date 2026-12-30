@@ -28,14 +28,14 @@ jobs:
         run: node --experimental-strip-types scripts/release-recovery.ts bootstrap
       - name: Install locked dependencies (no publication credential)
         run: pnpm install --frozen-lockfile
-      - name: Existing suites, types and compiled package checks
+      - name: Four-package suites, types, lint, builds and release safety regressions
         run: |
           node --experimental-strip-types scripts/check-recovery-packages.ts
       - name: Assemble ordinary package archives and hash manifest
         run: node --experimental-strip-types scripts/release-recovery.ts assemble
       - name: Fresh runner-native PostgreSQL
         run: node --experimental-strip-types scripts/native-recovery-postgres.ts start
-      - name: Fresh installed compiled consumer and process-crash proof
+      - name: Four compiled archives, loopback S3 and native PostgreSQL process-crash proof
         run: node --experimental-strip-types scripts/verify-recovery-release.ts
       - name: Stop only owned PostgreSQL
         if: always()

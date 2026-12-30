@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
-import { packages, repository, tag, digest, run } from './release-recovery.ts'
+import { packages, repository, tag, digest, run, closureFor, contentFiles } from './release-recovery.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'publication-test-'))
 const output = join(root, 'artifacts'), bin = join(root, 'bin')
@@ -17,10 +17,10 @@ const entries = packages.map(([folder, version], index) => {
   const staging = join(root, folder)
   mkdirSync(join(staging, 'package', 'dist'), { recursive: true })
   writeFileSync(join(staging, 'package', 'dist', 'index.js'), 'export {}\n')
-  const closure = Object.fromEntries(packages.slice(0, index).map(([p, v]) => [`@tanstack/${p}`, v]))
+  const closure = closureFor(index)
   writeFileSync(join(staging, 'package', 'package.json'), JSON.stringify({ name: `@tanstack/${folder}`, version, dependencies: closure }))
   const contents: Record<string, string> = {}
-  if (index === 2) for (const file of ['DELIVERY_RECOVERY.md', 'SCHEMA_MIGRATIONS.md', 'migrations/0000_workflow_store.sql', 'migrations/0001_fair_timer_claims.sql', 'migrations/0002_delivery_recovery.sql']) {
+  for (const file of contentFiles(folder)) {
     mkdirSync(dirname(join(staging, 'package', file)), { recursive: true })
     const bytes = readFileSync(`packages/${folder}/${file}`)
     writeFileSync(join(staging, 'package', file), bytes)

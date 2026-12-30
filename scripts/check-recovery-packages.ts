@@ -8,9 +8,9 @@ try {
   assert(process.env.RUNNER_TEMP)
   const evidence = join(process.env.RUNNER_TEMP, 'recovery-private')
   mkdirSync(evidence, { recursive: true, mode: 0o700 })
-  const check = (label: string, args: string[]) => {
+  const check = (label: string, args: string[], command = 'pnpm') => {
     try {
-      writeFileSync(join(evidence, `${label}.log`), run('pnpm', args), { mode: 0o600 })
+      writeFileSync(join(evidence, `${label}.log`), run(command, args), { mode: 0o600 })
     } catch (error: any) {
       writeFileSync(join(evidence, `${label}.log`), `${error.stdout ?? ''}\n${error.stderr ?? ''}`, { mode: 0o600 })
       throw new Error(`Failed ${label}`)
@@ -18,11 +18,15 @@ try {
     console.log(`${label}: passed`)
   }
   for (const [name] of packages) {
-    check(`${name}-tests`, ['exec', 'vitest', 'run', '--config', `packages/${name}/vitest.config.ts`, ...(name.endsWith('postgres') ? ['--maxWorkers', '1'] : [])])
+    check(`${name}-tests`, ['exec', 'vitest', 'run', '--config', `packages/${name}/vitest.config.ts`, ...((name.endsWith('postgres') || name.endsWith('s3')) ? ['--maxWorkers', '1'] : [])])
     check(`${name}-types`, ['exec', 'tsc', '--noEmit', '-p', `packages/${name}/tsconfig.json`])
     check(`${name}-build`, ['--filter', `@tanstack/${name}`, 'build'])
     check(`${name}-publint`, ['exec', 'publint', `packages/${name}`])
+    check(`${name}-lint`, ['--filter', `@tanstack/${name}`, 'run', 'lint'])
   }
+  check('release-selftest', ['--experimental-strip-types', 'scripts/release-recovery.ts', 'selftest'], process.execPath)
+  check('publication-regression', ['--experimental-strip-types', 'scripts/release-recovery.test.ts'], process.execPath)
+  check('retention-regression', ['--experimental-strip-types', 'scripts/retain-recovery-evidence.test.ts'], process.execPath)
   check('docs', ['run', 'test:docs'])
   check('workspace-consistency', ['run', 'test:sherif'])
 } catch {

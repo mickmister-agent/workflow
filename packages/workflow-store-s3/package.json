@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/workflow-store-s3",
-  "version": "0.0.1",
+  "version": "0.0.1-recovery.4",
   "description": "Bounded conditional S3 execution store for TanStack Workflow",
   "license": "MIT",
   "engines": {
@@ -22,6 +22,8 @@
     "dist",
     "src",
     "README.md",
+    "QUALIFICATION.md",
+    "VERIFICATION.md",
     "qualify-provider.mjs",
     "qualify-runtime.mjs",
     "qualification"

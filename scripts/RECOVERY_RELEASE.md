@@ -1,9 +1,25 @@
 # Maintained recovery package release
 
-The only release namespace is `mickmister-agent/workflow`, lightweight tag
-`recovery-0.0.6-recovery.3`. This is a GitHub Release of ordinary archives, not npm
-publication. Core stays 0.0.5; runtime/store are 0.0.4-recovery.3 and
-0.0.6-recovery.3. All three must come from one source commit.
+The next **unpublished candidate** uses `mickmister-agent/workflow`, lightweight
+tag `recovery-0.0.6-recovery.4`. This is a GitHub Release of ordinary archives,
+not npm publication. The approved implementation base is
+`75ba01cd055e3f0b26a082271e3b8576b9fc9f48`; release preparation changes packaging
+and qualification only, not runtime semantics. All four archives must come from
+one exact clean source commit:
+
+| Package | Candidate version / archive |
+| --- | --- |
+| core | `workflow-core-0.0.5-recovery.4.tgz` |
+| runtime | `workflow-runtime-0.0.4-recovery.4.tgz` |
+| Postgres | `workflow-store-drizzle-postgres-0.0.6-recovery.4.tgz` |
+| S3 | `workflow-store-s3-0.0.1-recovery.4.tgz` |
+
+The already-published `.3` release is immutable: preserve its tag, assets, manifest
+and existing consumers. In particular, core 0.0.5 from `.3` must never be replaced
+with changed core bytes. Both adapters depend on the new core/runtime only, never
+each other. `workspace:*` remains the source dependency policy; ordinary pnpm pack
+rewrites it to exact versions. No public registry, npm credentials, upstream
+release workflow or Changesets publishing configuration is changed.
 
 `workflow_dispatch` runs hosted qualification without a publication credential.
 A matching owned tag runs the same checks before a separate publication job.
@@ -15,11 +31,19 @@ publint, documentation and workspace consistency checks. Test stdout/stderr is
 kept under `$RUNNER_TEMP/recovery-private`, not in Actions artifacts or console
 payloads. Native PostgreSQL uses Ubuntu packages and an isolated runner-user
 cluster/socket; its actual server version is printed. No cloud/Fly secrets or
-Docker are needed. The fresh consumer installs exactly the three local archives,
-overrides all three logical names, checks nested resolution and executes their
-compiled ESM in separate OS processes. Package-owned SQL 0000/0001/0002 is applied
-from the installed archive. The release manifest checks exact migration/rollout
-file hashes against source, plus SHA256/SRI, versions and dependency closure.
+Docker are needed. The fresh consumer installs exactly the four local archives,
+overrides all four logical names, repeats installation with a frozen lock, checks
+nested realpaths/versions and executes compiled ESM and CJS. A separate worker
+uses the real S3 SDK with dummy credentials and loopback HTTP only: pause,
+committed signal admission with lost ACK, fresh runtime sweep, original history,
+one checkpoint/resolution, duplicate and shared core error identity are checked.
+No cloud credentials or live endpoint are used. The existing Postgres worker
+still executes compiled ESM in separate OS processes. Package-owned SQL 0000/0001/0002 is applied
+from the installed archive. The release manifest checks every tracked package-owned shipped source, migration,
+document and S3 qualification harness file against exact source, plus SHA256/SRI,
+versions and dependency closure. S3 includes QUALIFICATION.md and VERIFICATION.md.
+Compiled outputs are built by CI from the guarded clean source before packing;
+manifest source-file checks are not an independent reproducible-build proof.
 
 For signal and approval the proof kills the receiving process after native durable
 admission but before ACK, after native resolution commit but before append ACK,
@@ -103,9 +127,64 @@ immutable releases for repository-level enforcement; script refusal is not an
 administrative security boundary.
 
 Consumers must pin/override `@tanstack/workflow-core`,
-`@tanstack/workflow-runtime`, and `@tanstack/workflow-store-drizzle-postgres` to
+`@tanstack/workflow-runtime`, `@tanstack/workflow-store-drizzle-postgres`, and
+`@tanstack/workflow-store-s3` to
 the exact downloaded archives verified against the release manifest and retain
 the generated lockfile/integrity. Do not install just the store and allow npm to
 resolve upstream siblings. Rollout requires paired runtime/store with old workers
 drained; see the packaged DELIVERY_RECOVERY.md and SCHEMA_MIGRATIONS.md. Legacy
 lost payloads are unrecoverable. No custom scheduler/replay engine is introduced.
+
+## Parent release procedure and adoption (not performed here)
+
+1. Integrate/review the candidate commit and record the final 40-character source
+   SHA (integration changes the release identity). Confirm a clean tracked tree,
+   the four versions above, Node `22.23.5`, pnpm `10.33.2`, and an unused `.4` tag
+   and release identity. Never retarget an existing tag or reuse published bytes.
+2. Dispatch `recovery-release.yml` at that exact source first, without a tag.
+   Supply a fresh private create-only `RECOVERY_EVIDENCE_UPLOAD_URL` for this intent.
+   The staged workflow guards identity, installs frozen, tests/types/builds/lints/
+   publints all four packages, runs tooling regressions, assembles, then installs
+   and exercises the four compiled archives and native Postgres crash cases.
+   Check actual private evidence and exact-object retention readback; no telemetry,
+   traces, raw logs or DB may be uploaded as GitHub artifacts. Dispatch does not
+   publish. An uncertain retention PUT is not retry authorization.
+3. After acceptance, parent alone creates the lightweight tag
+   `recovery-0.0.6-recovery.4` at that exact SHA and pushes it. This starts a *new*
+   qualification intent requiring a fresh retention capability, then the separate
+   publication job downloads only archives/manifest. It verifies exact source,
+   tag and closure before the existing one-shot draft/upload/download/publish
+   sequence. Investigate every uncertain effect read-only; never rerun a failed
+   draft, use `--clobber`, delete assets, or move tags. If `.4` has acquired an
+   uncertain/conflicting identity, prepare a new distinct candidate instead.
+4. Read back the published release ID, exact tag/source, all five assets,
+   SHA256/SRI and source-bound manifest independently. Local tests and the dispatch
+   are not publication proof. No hashes/URLs here claim these assets exist yet.
+5. Only after publication, update the existing consumer
+   `gh-agentic-workflows/experiments/remote-composition-protocol`: it currently pins
+   `.3` core/runtime/Postgres in package.json **and** pnpm-workspace.yaml overrides.
+   Change those together to the `.4` filenames above and add S3 in both locations,
+   under `https://github.com/mickmister-agent/workflow/releases/download/recovery-0.0.6-recovery.4/`.
+   Preserve its own pnpm `12.18.0` pin and exotic-subdependency policy; do not
+   substitute workspace links or historical vendor archives. Regenerate and retain
+   its lock with machine pnpm, then run frozen install. Update its adoption verifier
+   version/hash/source/manifest pins and four-name nested-resolution checks and
+   README together. Requalify typecheck, protocol, native runner, factories and
+   lifecycle contracts using its existing private evidence/cleanup workflow. This
+   worktree does not modify that consumer or declare it adopted.
+
+### Remaining blockers / boundaries
+
+Hosted native Postgres qualification, private evidence transfer/readback,
+repository immutable-release enforcement, draft CLI behavior and actual final
+publication/readback remain parent responsibilities. The local archive S3 fixture
+is not a provider test; live R2 qualification and realistic operational load remain
+separate acceptance gates. No hosted graph activation, Pi restoration, production
+rollout or live service access is claimed. The environment may not provide
+`vd-disposable` or the workspace's referenced `vibe-kanban-vscode-web/AGENTS.md`;
+use owned disposable local test directories only and report that limitation.
+For local no-DB archive qualification after clean source assembly, set
+`RUNNER_TEMP` to a new owned directory and run
+`node --experimental-strip-types scripts/verify-recovery-release.ts recovery-dist --archives-only`
+with the same exact GitHub guard identity variables, and without GH/AWS/service
+credentials. CI deliberately omits this flag and retains all native Postgres tests.
