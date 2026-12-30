@@ -139,6 +139,10 @@ export async function localS3() {
       }
       res.setHeader('etag', etag)
       end()
+    } else if (req.method === 'DELETE') {
+      objects.delete(key)
+      res.statusCode = 204
+      end()
     } else error(405, 'MethodNotAllowed')
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))

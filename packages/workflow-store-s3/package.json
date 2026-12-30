@@ -22,12 +22,15 @@
     "dist",
     "src",
     "README.md",
-    "qualify-provider.mjs"
+    "qualify-provider.mjs",
+    "qualify-runtime.mjs",
+    "qualification"
   ],
   "scripts": {
     "build": "tsdown",
     "test:types": "tsc",
     "test:lib": "vitest run",
+    "qualify:runtime": "node qualify-runtime.mjs",
     "lint": "eslint ./src ./tests",
     "test:eslint": "eslint ./src ./tests"
   },

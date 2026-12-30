@@ -1,5 +1,7 @@
 # Local verification — S3 reviewer corrections
 
+S3-03 follow-up: maintained OS-process harness, exact local accounting, opt-in provider command and remaining live guarantees are recorded in [QUALIFICATION.md](./QUALIFICATION.md). The s3-02 evidence below remains historical; s3-03 does not claim a live R2 runtime pass.
+
 ## Scope and reproduction
 
 Read workspace `../../AGENTS.md`, s3-01 implementer scope, and the actual final assistant text in `../s3-01/reviewer.jsonl` using Node JSON parsing (not tool/thinking records). The workspace's referenced `vibe-kanban-vscode-web/AGENTS.md` is absent. Parent remains planner/second reviewer.
