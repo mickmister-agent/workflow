@@ -168,68 +168,73 @@ describe('S3 conditional publication over real SDK HTTP transport', () => {
     60000,
   )
 
-  it('keeps checkpoint/heartbeat CAS contention nonterminal without replaying a committed effect', async () => {
-    const store = fresh()
-    let heartbeat: Promise<unknown> | undefined
-    let calls = 0
-    const workflow = createWorkflow({ id: 'contention' }).handler(async (ctx) =>
-      ctx.step('effect', async () => {
-        calls++
-        if (calls === 1) {
-          const run = await fresh().loadRun('contention')
-          transport.raceGets()
-          heartbeat = fresh()
-            .heartbeatRunLease({
-              runId: 'contention',
-              leaseOwner: run!.lease!.owner,
-              leaseGeneration: run!.lease!.generation,
-              now: Date.now(),
-              leaseMs: 60000,
-            })
-            .catch((error: unknown) => error)
-        }
-        return 7
-      }),
-    )
-    const make = (s: WorkflowExecutionStore) =>
-      defineWorkflowRuntime({
-        store: s,
-        telemetry: false,
-        workflows: { contention: { load: () => Promise.resolve(workflow) } },
+  it.each(['checkpoint', 'heartbeat'] as const)(
+    'keeps contention nonterminal when %s wins CAS',
+    async (winner) => {
+      const store = fresh()
+      let heartbeat: Promise<unknown> | undefined
+      let calls = 0
+      const workflow = createWorkflow({ id: 'contention' }).handler(
+        async (ctx) =>
+          ctx.step('effect', async () => {
+            calls++
+            if (calls === 1) {
+              const run = await fresh().loadRun('contention')
+              transport.raceGets()
+              transport.racePuts(winner)
+              heartbeat = fresh()
+                .heartbeatRunLease({
+                  runId: 'contention',
+                  leaseOwner: run!.lease!.owner,
+                  leaseGeneration: run!.lease!.generation,
+                  now: Date.now(),
+                  leaseMs: 60000,
+                })
+                .catch((error: unknown) => error)
+            }
+            return 7
+          }),
+      )
+      const make = (s: WorkflowExecutionStore) =>
+        defineWorkflowRuntime({
+          store: s,
+          telemetry: false,
+          workflows: { contention: { load: () => Promise.resolve(workflow) } },
+        })
+      const start = transport.attempts.length
+      const result = await make(store).startRun({
+        workflowId: 'contention',
+        runId: 'contention',
+        input: {},
+        leaseMs: 60000,
       })
-    const start = transport.attempts.length
-    const result = await make(store).startRun({
-      workflowId: 'contention',
-      runId: 'contention',
-      input: {},
-      leaseMs: 60000,
-    })
-    await heartbeat
-    expect(['running', 'completed']).toContain(result.kind)
-    expect(
-      transport.attempts.slice(start).filter((a) => a.status === 412),
-    ).toHaveLength(1)
-    const committed = (await fresh().readEvents({ runId: 'contention' })).some(
-      (e) => e.eventType === 'STEP_FINISHED',
-    )
-    const beforeSweep = calls
-    await make(fresh()).sweep({
-      maxRecoveredRuns: 1,
-      maxTimers: 0,
-      maxScheduledRuns: 0,
-    })
-    expect((await fresh().loadRun('contention'))?.output).toBe(7)
-    expect(calls).toBe(beforeSweep + (committed ? 0 : 1))
-    assertAttemptTelemetry()
-    // Includes inspection GETs above and below the drive, plus the empty sweep.
-    if (committed)
-      expect(requestTotals(start)).toEqual({
-        get: 16,
-        list: 1,
-        put: 8,
-        failed: 2,
+      await heartbeat
+      expect(['running', 'completed']).toContain(result.kind)
+      expect(
+        transport.attempts.slice(start).filter((a) => a.status === 412),
+      ).toHaveLength(1)
+      const committed = (
+        await fresh().readEvents({ runId: 'contention' })
+      ).some((e) => e.eventType === 'STEP_FINISHED')
+      expect(committed).toBe(winner === 'checkpoint')
+      const beforeSweep = calls
+      await make(fresh()).sweep({
+        maxRecoveredRuns: 1,
+        maxTimers: 0,
+        maxScheduledRuns: 0,
       })
-  }, 60000)
+      expect((await fresh().loadRun('contention'))?.output).toBe(7)
+      expect(calls).toBe(beforeSweep + (committed ? 0 : 1))
+      assertAttemptTelemetry()
+      // Includes inspection GETs above and below the drive, plus the empty sweep.
+      expect(requestTotals(start)).toEqual(
+        committed
+          ? { get: 16, list: 1, put: 8, failed: 2 }
+          : { get: 27, list: 1, put: 13, failed: 2 },
+      )
+    },
+    60000,
+  )
 
   it('durably rotates incompatible a behind queued b across fresh sweeps with a fixed clock', async () => {
     const now = Date.now()

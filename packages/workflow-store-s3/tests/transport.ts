@@ -20,6 +20,9 @@ export async function localS3() {
   let ambiguousNextPut = false
   let interruptResolution = false
   let holdGets = 0
+  let firstPut: 'checkpoint' | 'heartbeat' | undefined
+  let resumeLosingPut: (() => void) | undefined
+  const putWaiters: Array<{ checkpoint: boolean; resume: () => void }> = []
   const held: Array<() => void> = []
   const xml = (text: string) =>
     text
@@ -79,6 +82,26 @@ export async function localS3() {
         if (holdGets === 0) held.splice(0).forEach((f) => f())
       } else respond()
     } else if (req.method === 'PUT') {
+      if (firstPut) {
+        await new Promise<void>((resume) => {
+          putWaiters.push({
+            checkpoint: body.includes('STEP_FINISHED'),
+            resume,
+          })
+          if (putWaiters.length === 2) {
+            const checkpointFirst = firstPut === 'checkpoint'
+            firstPut = undefined
+            putWaiters.sort(
+              (a, b) =>
+                Number(b.checkpoint === checkpointFirst) -
+                Number(a.checkpoint === checkpointFirst),
+            )
+            const [winner, loser] = putWaiters.splice(0)
+            resumeLosingPut = loser!.resume
+            winner!.resume()
+          }
+        })
+      }
       if (conflictNextPut) {
         conflictNextPut = false
         return error(412, 'PreconditionFailed')
@@ -102,6 +125,8 @@ export async function localS3() {
       }
       const etag = `"${++serial}"`
       objects.set(key, { body, etag })
+      resumeLosingPut?.()
+      resumeLosingPut = undefined
       if (loseNextPut || ambiguousNextPut) {
         loseNextPut = false
         if (ambiguousNextPut) {
@@ -126,6 +151,9 @@ export async function localS3() {
     },
     throttlePut: () => {
       throttleNextPut = true
+    },
+    racePuts: (first: 'checkpoint' | 'heartbeat') => {
+      firstPut = first
     },
     conflictPut: () => {
       conflictNextPut = true
