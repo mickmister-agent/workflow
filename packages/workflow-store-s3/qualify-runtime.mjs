@@ -2,28 +2,24 @@
 import {
   privateCapture,
   providerConfig,
-  runQualification,
+  qualificationReport,
 } from './qualification/run.mjs'
 
 let capture
-let accounting
 try {
   const config = providerConfig() // Validate consent before any network traffic.
   capture = await privateCapture(process.env.S3_QUALIFY_CAPTURE_PATH)
-  const result = await runQualification(config, {
-    observe: (value) => {
-      accounting = value
-    },
-  })
-  const output = { ...result, ...accounting }
-  if (capture) await capture.writeFile(`${JSON.stringify(output, null, 2)}\n`)
-  console.log(JSON.stringify(output))
+  const output = await qualificationReport(config, { capture })
+  if (output.pass) console.log(JSON.stringify(output))
+  else {
+    console.error(JSON.stringify(output))
+    process.exitCode = 1
+  }
 } catch {
   const output = {
     pass: false,
     message:
       'Runtime qualification failed; credentials and SDK errors suppressed.',
-    ...accounting,
   }
   if (capture) await capture.writeFile(`${JSON.stringify(output, null, 2)}\n`)
   console.error(JSON.stringify(output))

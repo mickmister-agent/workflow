@@ -28,7 +28,7 @@ export async function privateCapture(path) {
 
 export async function runQualification(
   base,
-  { fault, observe, progress } = {},
+  { fault, observe, progress, adminTimeoutMs = 30000 } = {},
 ) {
   const attempt = randomUUID()
   const config = { ...base, prefix: `${base.prefix}${attempt}/` }
@@ -41,6 +41,10 @@ export async function runQualification(
     credentials: config.credentials,
   })
   instrumentAdmin(admin, adminRecord)
+  // One attempt only, including cleanup DELETEs. Abort also bounds stalled
+  // response bodies, not just connection/header establishment.
+  const adminSend = (command) =>
+    admin.send(command, { abortSignal: AbortSignal.timeout(adminTimeoutMs) })
   const Bucket = config.bucket
   const marker = `${config.prefix}owner`
   const records = []
@@ -111,7 +115,7 @@ export async function runQualification(
   const inspect = (runId) => turn('inspect', { runId })
   const sweep = (args = {}) => turn('sweep', args)
   try {
-    await admin.send(
+    await adminSend(
       new PutObjectCommand({
         Bucket,
         Key: marker,
@@ -279,7 +283,7 @@ export async function runQualification(
         let token
         const ownedKeys = []
         do {
-          const page = await admin.send(
+          const page = await adminSend(
             new ListObjectsV2Command({
               Bucket,
               Prefix: config.prefix,
@@ -295,8 +299,8 @@ export async function runQualification(
         } while (token)
         // Finish pagination before deleting (offset-style test transports must not skip keys).
         for (const Key of ownedKeys)
-          await admin.send(new DeleteObjectCommand({ Bucket, Key }))
-        const remaining = await admin.send(
+          await adminSend(new DeleteObjectCommand({ Bucket, Key }))
+        const remaining = await adminSend(
           new ListObjectsV2Command({
             Bucket,
             Prefix: config.prefix,
@@ -317,6 +321,32 @@ export async function runQualification(
       })
     }
   }
+}
+
+// Shared by the CLI and local failure regressions. Never serialize thrown SDK
+// errors (which may contain endpoint, signed headers, keys or response content).
+export async function qualificationReport(base, { capture, ...options } = {}) {
+  let accounting
+  let output
+  try {
+    const result = await runQualification(base, {
+      ...options,
+      observe: (value) => {
+        accounting = value
+        options.observe?.(value)
+      },
+    })
+    output = { ...result, ...accounting }
+  } catch {
+    output = {
+      pass: false,
+      message:
+        'Runtime qualification failed; credentials and SDK errors suppressed.',
+      ...accounting,
+    }
+  }
+  if (capture) await capture.writeFile(`${JSON.stringify(output, null, 2)}\n`)
+  return output
 }
 
 export function providerConfig() {

@@ -13,6 +13,7 @@ export async function localS3() {
     at: number
   }> = []
   let serial = 0
+  let truncateNextList = false
   let loseNextPut = false
   let throttleNextPut = false
   let conflictNextPut = false
@@ -53,6 +54,18 @@ export async function localS3() {
       end(`<Error><Code>${code}</Code></Error>`)
     }
     if (url.searchParams.get('list-type') === '2') {
+      if (truncateNextList) {
+        truncateNextList = false
+        res.writeHead(200, {
+          'content-type': 'application/xml',
+          'content-length': '999',
+        })
+        const partial = '<ListBucketResult>'
+        record.receivedBytes += Buffer.byteLength(partial)
+        res.write(partial)
+        setTimeout(() => res.destroy(), 30)
+        return
+      }
       const prefix = url.searchParams.get('prefix') ?? ''
       const all = [...objects.keys()].filter((k) => k.startsWith(prefix)).sort()
       const start = Number(url.searchParams.get('continuation-token') ?? 0)
@@ -150,6 +163,9 @@ export async function localS3() {
     objects,
     attempts,
     endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    truncateList: () => {
+      truncateNextList = true
+    },
     losePut: () => {
       loseNextPut = true
     },

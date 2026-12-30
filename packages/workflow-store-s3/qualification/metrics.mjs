@@ -1,4 +1,4 @@
-import { Readable, Transform } from 'node:stream'
+import { Readable, Transform, pipeline } from 'node:stream'
 
 // Compact, bounded counters only: never retain request URLs, keys, headers or errors.
 export function recorder() {
@@ -42,34 +42,53 @@ export function instrumentAdmin(client, record) {
         direction: 'sent',
       })
     const start = performance.now()
+    let failed = false
+    let finished = false
+    const fail = (kind) => {
+      if (failed) return
+      failed = true
+      add('workflow.s3.request.errors', 1, { ...attrs, kind })
+    }
+    const finish = () => {
+      if (finished) return
+      finished = true
+      add('workflow.s3.request.duration', performance.now() - start, attrs)
+    }
     try {
       const response = await handle(req, options)
-      if (response.response.statusCode >= 400)
-        add('workflow.s3.request.errors', 1, { ...attrs, kind: 'http' })
+      if (response.response.statusCode >= 400) fail('http')
       const body = response.response.body
       if (body instanceof Readable) {
-        response.response.body = body.pipe(
-          new Transform({
-            transform(chunk, _encoding, callback) {
-              add('workflow.s3.request.bytes', chunk.length, {
-                ...attrs,
-                direction: 'received',
-              })
-              callback(null, chunk)
-            },
-          }),
-        )
-      } else if (body)
-        add('workflow.s3.request.bytes', Buffer.byteLength(body), {
-          ...attrs,
-          direction: 'received',
+        const counted = new Transform({
+          transform(chunk, _encoding, callback) {
+            add('workflow.s3.request.bytes', chunk.length, {
+              ...attrs,
+              direction: 'received',
+            })
+            callback(null, chunk)
+          },
         })
+        // pipe() alone leaves the SDK waiting forever when the source aborts.
+        // pipeline forwards failure and destroys both sides, including when the
+        // SDK stops consuming. Count the attempt only once if HTTP already failed.
+        response.response.body = counted
+        pipeline(body, counted, (error) => {
+          if (error) fail('transport')
+          finish()
+        })
+      } else {
+        if (body)
+          add('workflow.s3.request.bytes', Buffer.byteLength(body), {
+            ...attrs,
+            direction: 'received',
+          })
+        finish()
+      }
       return response
     } catch (error) {
-      add('workflow.s3.request.errors', 1, { ...attrs, kind: 'transport' })
+      fail('transport')
+      finish()
       throw error
-    } finally {
-      add('workflow.s3.request.duration', performance.now() - start, attrs)
     }
   }
 }
