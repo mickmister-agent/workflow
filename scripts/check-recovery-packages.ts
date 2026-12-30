@@ -18,7 +18,7 @@ try {
     console.log(`${label}: passed`)
   }
   for (const [name] of packages) {
-    check(`${name}-tests`, ['exec', 'vitest', 'run', '--config', `packages/${name}/vitest.config.ts`, ...((name.endsWith('postgres') || name.endsWith('s3')) ? ['--maxWorkers', '1'] : [])])
+    check(`${name}-tests`, ['exec', 'vitest', 'run', '--config', `packages/${name}/vitest.config.ts`, ...((name.endsWith('postgres') || name.endsWith('s3')) ? ['--maxWorkers', '1'] : []), ...(name.endsWith('postgres') ? ['--testTimeout', '60000'] : [])])
     check(`${name}-types`, ['exec', 'tsc', '--noEmit', '-p', `packages/${name}/tsconfig.json`])
     check(`${name}-build`, ['--filter', `@tanstack/${name}`, 'build'])
     check(`${name}-publint`, ['exec', 'publint', `packages/${name}`])
