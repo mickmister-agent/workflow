@@ -49,7 +49,7 @@ try {
   const before = await fresh().readEvents({ runId: 'archive' })
   const signal = { signalId: 'answer-1', name: 'answer', payload: { answer: 42 }, meta: { source: 'archive-fixture' } }
   transport.losePut() // Committed admission; SDK observes lost ACK and reconciles once.
-  assert.equal((await fresh().deliverSignal({ runId: 'archive', ...signal })).kind, 'delivered')
+  assert.equal((await fresh().deliverSignal({ runId: 'archive', delivery: signal, now: Date.now() })).kind, 'delivered')
   assert(await fresh().loadPendingDelivery('archive'))
   await runtime().sweep({ maxRecoveredRuns: 1, maxTimers: 0, maxScheduledRuns: 0 })
   const run = await fresh().loadRun('archive')
@@ -61,7 +61,7 @@ try {
   assert.equal(events.filter(e => e.eventType === 'SIGNAL_RESOLVED').length, 1)
   assert.equal(events.filter(e => e.eventType === 'STEP_FINISHED').length, 1)
   assert.equal(await fresh().loadPendingDelivery('archive'), undefined)
-  assert.equal((await fresh().deliverSignal({ runId: 'archive', ...signal })).kind, 'duplicate')
+  assert.equal((await fresh().deliverSignal({ runId: 'archive', delivery: signal, now: Date.now() })).kind, 'duplicate')
   // An actual adapter conflict must share the consumer core's class identity.
   await assert.rejects(fresh().appendEvents({ runId: 'unclaimed-conflict', expectedNextIndex: -1, events: [] }), LogConflictError)
   console.log('Four compiled archives: ESM/CJS, exact versions, single nested closure; loopback S3 lost-ACK admission/replay/duplicate passed.')
