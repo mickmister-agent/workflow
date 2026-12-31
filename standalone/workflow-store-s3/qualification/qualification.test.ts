@@ -69,6 +69,85 @@ test('post-reservation failure cleans only the owned scope and captures sanitize
   } finally { await capture.close(); await s3.close(); await rm(dir, { recursive: true }) }
 })
 
+test('lost reservation acknowledgment retains the committed object without cleanup authority or retries', { timeout: 15000 }, async () => {
+  const s3 = await localS3(); const dir = await mkdtemp(join(tmpdir(), 'qualification-reservation-'))
+  const path = join(dir, 'failure.json'); const capture = await privateCapture(path)
+  s3.losePut()
+  try {
+    const output = await qualificationReport(config(s3.endpoint), { capture })
+    const saved = JSON.parse(await readFile(path, 'utf8'))
+    assert.deepEqual(saved, output)
+    assert.equal(saved.pass, false); assert.equal(saved.cleanupSucceeded, false)
+    assert.equal(saved.cleanupStatus, 'unverified-no-authority')
+    assert.equal(saved.interruptedMetricsMayBeIncomplete, false)
+    assert.equal(s3.attempts.length, 1); assert.equal(s3.attempts[0].method, 'PUT'); assert.equal(s3.attempts[0].status, 0)
+    assert.equal(s3.objects.size, 1)
+    assert.equal(s3.objects.get(`qualification/local/${saved.attempt}/owner`)?.body, saved.attempt)
+    assert.equal(total(saved.adminMetrics as Metric[], 'workflow.s3.request.attempts'), 1)
+    assert.ok(!JSON.stringify(saved).includes('LOCAL_ONLY'))
+  } finally { await capture.close(); await s3.close(); await rm(dir, { recursive: true }) }
+})
+
+test('overall deadline kills active children with incomplete accounting and cannot report success', { timeout: 15000 }, async () => {
+  const s3 = await localS3(); const dir = await mkdtemp(join(tmpdir(), 'qualification-deadline-'))
+  const path = join(dir, 'failure.json'); const capture = await privateCapture(path)
+  let expired = false
+  try {
+    const output = await qualificationReport(config(s3.endpoint), { capture, fault: (phase, expire) => {
+      // A real fresh process has sent its final metrics but remains tracked until exit.
+      if (phase === 'message:create:done') { expired = true; expire() }
+    } })
+    const saved = JSON.parse(await readFile(path, 'utf8')); assert.deepEqual(saved, output)
+    assert.ok(expired); assert.equal(saved.pass, false)
+    assert.equal(saved.interruptedMetricsMayBeIncomplete, true)
+    assert.equal(saved.cleanupSucceeded, true); assert.equal(saved.cleanupStatus, 'verified-empty')
+    assert.equal(s3.objects.size, 0)
+    assert.ok(!JSON.stringify(saved).includes('LOCAL_ONLY'))
+  } finally { await capture.close(); await s3.close(); await rm(dir, { recursive: true }) }
+})
+
+test('deadline without active children still fails, without claiming interrupted metrics', { timeout: 15000 }, async () => {
+  const s3 = await localS3()
+  try {
+    const output = await qualificationReport(config(s3.endpoint), { fault: (phase, expire) => { if (phase === 'reserved') expire() } })
+    assert.equal(output.pass, false); assert.equal(output.interruptedMetricsMayBeIncomplete, false)
+    assert.equal(output.cleanupStatus, 'verified-empty'); assert.equal(s3.objects.size, 0)
+  } finally { await s3.close() }
+})
+
+test('deadline after all scenarios cannot produce a successful final capture', { timeout: 240000 }, async () => {
+  const s3 = await localS3(); const dir = await mkdtemp(join(tmpdir(), 'qualification-completion-deadline-'))
+  const path = join(dir, 'failure.json'); const capture = await privateCapture(path)
+  let expired = false
+  try {
+    const output = await qualificationReport(config(s3.endpoint), { capture, fault: (phase, expire) => {
+      if (phase === 'resolution') s3.interruptResolution()
+      if (phase === 'scenarios-complete') { expired = true; expire() }
+    } })
+    const saved = JSON.parse(await readFile(path, 'utf8')); assert.deepEqual(saved, output)
+    assert.ok(expired); assert.equal(saved.pass, false); assert.equal(saved.interruptedMetricsMayBeIncomplete, false)
+    assert.equal(saved.cleanupStatus, 'verified-empty'); assert.equal(s3.objects.size, 0)
+  } finally { await capture.close(); await s3.close(); await rm(dir, { recursive: true }) }
+})
+
+test('live and takeover competing claims cannot pass on arbitrary transport failures', { timeout: 240000 }, async () => {
+  for (const target of ['live', 'takeover']) {
+    const s3 = await localS3(); let injected = false
+    try {
+      const output = await qualificationReport(config(s3.endpoint), { fault: phase => {
+        if (phase === 'resolution') s3.interruptResolution()
+        if ((!injected && target === 'live' && phase === 'message:stale:ready') ||
+          (!injected && target === 'takeover' && phase === 'message:claim:claim-denied')) {
+          injected = true; s3.failGet()
+        }
+      } })
+      assert.ok(injected); assert.equal(output.pass, false, target)
+      assert.equal(output.cleanupStatus, 'verified-empty'); assert.equal(s3.objects.size, 0)
+      assert.ok(s3.attempts.some(a => a.method === 'GET' && a.status === 503))
+    } finally { await s3.close() }
+  }
+})
+
 test('cleanup discovery failure is fail-closed: no deletion and sanitized failure accounting', { timeout: 15000 }, async () => {
   const s3 = await localS3()
   try {
@@ -116,11 +195,16 @@ test('full provider CLI over controlled HTTPS loopback, success and failure capt
   }
   try {
     const path = join(dir, 'success.json'); const success = await cli(path)
-    assert.equal(success.code, 0, success.output); assert.equal(JSON.parse(await readFile(path, 'utf8')).pass, true)
+    assert.equal(success.code, 0, success.output)
+    const successCapture = JSON.parse(await readFile(path, 'utf8'))
+    assert.equal(successCapture.pass, true); assert.equal(successCapture.cleanupStatus, 'verified-empty')
     assert.equal((await stat(path)).mode & 0o777, 0o600); assert.equal(s3.objects.size, 0)
     failReservation = true
     const failurePath = join(dir, 'failure.json'); const failure = await cli(failurePath)
-    assert.equal(failure.code, 1); assert.equal(JSON.parse(await readFile(failurePath, 'utf8')).pass, false)
+    assert.equal(failure.code, 1)
+    const failureCapture = JSON.parse(await readFile(failurePath, 'utf8'))
+    assert.equal(failureCapture.pass, false); assert.equal(failureCapture.cleanupSucceeded, false)
+    assert.equal(failureCapture.cleanupStatus, 'unverified-no-authority')
     assert.equal(s3.objects.size, 0)
     for (const text of [success.output, failure.output]) { assert.ok(!text.includes('LOCAL_ONLY')); assert.ok(!text.includes(endpoint)) }
     const attempts = s3.attempts.length

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { metrics } from '@opentelemetry/api'
 import { createWorkflow } from '@tanstack/workflow-core'
-import { createS3WorkflowStore, claimSingleRun } from '@candidate/workflow-store-s3'
+import { createS3WorkflowStore, claimSingleRun, S3StoreConflictError } from '@candidate/workflow-store-s3'
 import { boundedClient, recorder } from './metrics.js'
 import { LIMITS } from './protocol.js'
 import type { Command, Message } from './protocol.js'
@@ -46,7 +46,19 @@ process.once('message', async ({ config, action, runId, mode, value }: Command) 
     } else if (action === 'discover') {
       await done(await store.listRuns({ limit: 16 }))
     } else if (action === 'claim' || action === 'stale') {
-      const worker = await claimSingleRun(store, { runId, owner: `process-${process.pid}`, leaseMs: action === 'stale' ? 5000 : 30000 })
+      let worker: Awaited<ReturnType<typeof claimSingleRun>>
+      try {
+        worker = await claimSingleRun(store, { runId, owner: `process-${process.pid}`, leaseMs: action === 'stale' ? 5000 : 30000 })
+      } catch (error) {
+        // Only exact ownership/conditional rejection from the claim itself counts.
+        // SDK/transport/assertion errors must retain the generic failure path.
+        if (action === 'claim' && (error instanceof S3StoreConflictError ||
+          (error instanceof Error && error.message === 'Run not claimed: not-claimable'))) {
+          await send({ kind: 'claim-denied', metrics: record.snapshot() })
+          return
+        }
+        throw error
+      }
       const run = await store.loadRun(runId); assert.ok(run?.lease?.generation)
       if (action === 'claim') {
         await send({ kind: 'ready', value: run.lease, metrics: record.snapshot() })

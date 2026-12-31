@@ -50,7 +50,10 @@ No exporter or tracing backend is configured. Do not publish captures as artifac
 
 * Creates a random UUID child scope and reserves `owner` with `If-None-Match: *`.
   A second identical create must fail with HTTP 412. Reservation failure or an
-  ambiguous reservation acknowledgment grants **no cleanup authority**.
+  ambiguous reservation acknowledgment grants **no cleanup authority**. A committed
+  reservation with a lost response is left untouched: no retry, read, list or delete.
+  Its failed report has `cleanupSucceeded: false` and
+  `cleanupStatus: "unverified-no-authority"`; the parent must treat residue as unknown.
 * Uses separate compiled OS processes for creation, native `claimSingleRun`
   drives, exact admission, inspection and recovery. Early answers are rejected;
   identical answers/approvals are duplicate-safe; changed answer envelopes reject.
@@ -61,7 +64,10 @@ No exporter or tracing backend is configured. Do not publish captures as artifac
   process and verifies the immutable prefix and exactly two finished steps.
 * Leaves a stale process alive, denies a live competing claim, waits for real
   expiry, starts two competing claim processes, requires exactly one winner and a
-  new generation. Stale append, state, timer, heartbeat and protected work deny;
+  new generation. Losing claims must specifically report a native not-claimable
+  ownership result or an adapter conditional-write conflict; arbitrary worker
+  failures, SDK errors and timeouts fail qualification instead. Stale append,
+  state, timer, heartbeat and protected work deny;
   stale release must leave the replacement unchanged. Final release is accounted.
 * Persists a native timer, explicitly admits one due timer, drives to completion.
   There is no synthetic future clock, automatic sweep or continuous timer driver.
@@ -72,12 +78,23 @@ No exporter or tracing backend is configured. Do not publish captures as artifac
   DELETE failure stops cleanup, without retry. Final list must be empty and not
   truncated. No base-prefix scans, bucket-wide scans or sibling cleanup.
 
-Cleanup failure makes the command fail even if scenarios passed. Reports include
+Cleanup failure makes the command fail even if scenarios passed. Only a final
+empty, non-truncated scoped list after authorized cleanup sets
+`cleanupSucceeded: true` and `cleanupStatus: "verified-empty"`. Authorized cleanup
+that fails remains `unverified-cleanup-failed`; absence of confirmed reservation
+remains `unverified-no-authority`, even if the failed PUT may not have committed.
+Reports include
 attempt UUID, cleanup result, per-turn actual OTel transport attempts/entity bytes,
 errors and duration aggregates, admin reservation/list/delete metrics, process-turn
 and end-to-end latency, limits and gaps. Initial 404s, intentional marker 412 and
 claim conflicts are included in error counts: errors are not automatically evidence
 of provider malfunction. Lease/claim race outcome changes can vary totals.
+
+The overall scenario deadline latches a failure even without active children;
+no later scenario success can override it. Before killing active children it sets
+`interruptedMetricsMayBeIncomplete`, as does the per-child timeout. The local-only
+fault hook can trigger that same deadline handler; provider argv/environment cannot
+alter the handler or shorten limits.
 
 `interruptedMetricsMayBeIncomplete` marks unexpected forced termination: HTTP work
 in flight at a forced kill cannot be reliably reconstructed from a dead worker.
@@ -114,17 +131,20 @@ pnpm test
 bash consumer.sh
 ```
 
-Six new compiled tests cover consent/capture safety, the complete fresh-process
+Eleven compiled tests cover consent/capture safety, the complete fresh-process
 scenario with **locally injected** lost admission acknowledgment and failed native
 resolution, exact OTel versus HTTP accounting, truncated/escaping/repeating/oversize
 cleanup discovery, sanitized post-reservation failure capture, no destructive retry,
-and **the actual provider CLI** against an
+committed/lost reservation acknowledgment with untouched residue and no authority,
+overall deadline kills and final captures (including a deadline after all scenarios),
+and rejection of arbitrary transport failures as competing-claim evidence.
+They also cover **the actual provider CLI** against an
 ephemeral controlled HTTPS loopback proxy (private CA), both success and failure.
 No environment bypass for HTTP, shortened leases, faults or TLS verification is
 provided by the provider CLI. Temp keys/certificates/captures are owned and removed.
 
-The complete injected local run measured **243 attempts, 63,203 sent entity bytes,
-178,297 received entity bytes, 9 errors** in one run. Values vary with timestamps,
+The complete injected local run measured **242 attempts, 62,809 sent entity bytes,
+178,251 received entity bytes, 8 errors** in the correction run. Values vary with timestamps,
 ETags, lease/claim races and process timing; tests assert actual accounting equality,
 not those fixed totals. Controlled injected failures are labeled
 `controlled-local-injected`; CLI output is labeled `provider`, even when its endpoint

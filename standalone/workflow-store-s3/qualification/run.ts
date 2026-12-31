@@ -39,11 +39,11 @@ export function providerConfig(env: NodeJS.ProcessEnv = process.env): Config {
 }
 interface Snapshot { run: WorkflowExecution; events: Awaited<ReturnType<S3WorkflowStore['readEvents']>>; pending?: unknown }
 interface Record { action: string; metrics: Metric[]; latencyMs: number }
-export interface Accounting { attempt: string; cleanupSucceeded: boolean; records: Record[]; adminMetrics: Metric[]; totalLatencyMs: number; interruptedMetricsMayBeIncomplete: boolean }
+export interface Accounting { attempt: string; cleanupStatus: 'unverified-no-authority' | 'unverified-cleanup-failed' | 'verified-empty'; cleanupSucceeded: boolean; records: Record[]; adminMetrics: Metric[]; totalLatencyMs: number; interruptedMetricsMayBeIncomplete: boolean }
 interface Options {
   observe?: (accounting: Accounting) => void
   /** Local test hooks are never read from provider environment or argv. */
-  fault?: (phase: string) => void
+  fault?: (phase: string, expireDeadline: () => void) => void
 }
 export async function runQualification(base: Config, options: Options = {}) {
   const attempt = randomUUID(); const config = { ...base, prefix: `${base.prefix}${attempt}/` }
@@ -52,9 +52,20 @@ export async function runQualification(base: Config, options: Options = {}) {
   const Bucket = config.bucket; const marker = `${config.prefix}owner`
   let reserved = false; let cleanupSucceeded = false; let interruptedMetricsMayBeIncomplete = false; let turns = 0
   const records: Record[] = []; const children = new Set<ChildProcess>(); const start = performance.now()
-  const deadline = setTimeout(() => { for (const child of children) child.kill('SIGKILL') }, LIMITS.totalMs)
+  let deadlineExpired = false
+  function expireDeadline() {
+    deadlineExpired = true
+    if (children.size) interruptedMetricsMayBeIncomplete = true
+    for (const child of children) child.kill('SIGKILL')
+  }
+  const deadline = setTimeout(expireDeadline, LIMITS.totalMs)
+  const inject = (phase: string) => options.fault?.(phase, expireDeadline)
+  function assertDeadline() {
+    if (deadlineExpired || performance.now() - start >= LIMITS.totalMs) throw new Error('Qualification deadline exceeded')
+  }
   function launch(action: string, runId: string, mode?: string, value?: unknown) {
-    if (++turns > LIMITS.turns || performance.now() - start > LIMITS.totalMs) throw new Error('Qualification budget exceeded')
+    assertDeadline()
+    if (++turns > LIMITS.turns) throw new Error('Qualification budget exceeded')
     const child = fork(new URL('./worker.js', import.meta.url), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: {
       PATH: process.env.PATH,
       ...(process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}),
@@ -78,6 +89,8 @@ export async function runQualification(base: Config, options: Options = {}) {
         if (previous !== -1) records.splice(previous, 1)
         records.push({ action: `${turnNumber}:${action}`, metrics: message.metrics, latencyMs: performance.now() - began })
       }
+      if (message) inject(`message:${action}:${message.kind}`)
+      assertDeadline()
       if (!message || message.kind === 'failed') throw new Error('Qualification child failed')
       return message
     } }
@@ -91,7 +104,7 @@ export async function runQualification(base: Config, options: Options = {}) {
   try {
     await admin.send(new PutObjectCommand({ Bucket, Key: marker, Body: attempt, IfNoneMatch: '*' }))
     reserved = true
-    options.fault?.('reserved')
+    inject('reserved')
     // Explicitly prove create-only behavior without writing a different value.
     await assert.rejects(admin.send(new PutObjectCommand({ Bucket, Key: marker, Body: attempt, IfNoneMatch: '*' })), (e: unknown) => {
       return !!e && typeof e === 'object' && '$metadata' in e && (e.$metadata as { httpStatusCode?: number }).httpStatusCode === 412
@@ -100,12 +113,12 @@ export async function runQualification(base: Config, options: Options = {}) {
     assert.equal(await turn('answer', 'answer'), 'not-waiting')
     assert.equal(await turn('drive', 'answer', 'answer'), 'paused')
     const paused = await inspect('answer')
-    options.fault?.('admission')
+    inject('admission')
     assert.equal(await turn('answer', 'answer'), 'delivered')
     const admitted = await inspect('answer')
     assert.deepEqual(admitted.events, paused.events); assert.ok(admitted.pending)
     if (options.fault) {
-      options.fault('resolution')
+      inject('resolution')
       await assert.rejects(turn('drive', 'answer', 'answer'))
       const interrupted = await inspect('answer'); assert.deepEqual(interrupted.pending, admitted.pending); assert.deepEqual(interrupted.events, paused.events)
     }
@@ -137,14 +150,15 @@ export async function runQualification(base: Config, options: Options = {}) {
     const stale = launch('stale', 'stale'); const ready = await stale.next()
     const lease = ready.value as { expiresAt: number; generation: number }
     // A second OS process must not adopt a live generation.
-    await assert.rejects(turn('claim', 'stale'))
+    const liveCompetitor = launch('claim', 'stale')
+    assert.equal((await liveCompetitor.next()).kind, 'claim-denied'); await liveCompetitor.exit
     await sleep(Math.max(0, lease.expiresAt - Date.now()) + 50)
     const contenders = [launch('claim', 'stale'), launch('claim', 'stale')]
-    const claims = await Promise.allSettled(contenders.map(p => p.next()))
-    assert.equal(claims.filter(c => c.status === 'fulfilled').length, 1)
-    const winner = claims.findIndex(c => c.status === 'fulfilled')
-    const replaced = claims[winner]; assert.ok(replaced.status === 'fulfilled')
-    assert.notEqual((replaced.value.value as { generation: number }).generation, lease.generation)
+    // A transport error, timeout or arbitrary worker failure is NOT a losing claim.
+    const claims = await Promise.all(contenders.map(p => p.next()))
+    assert.deepEqual(claims.map(c => c.kind).sort(), ['claim-denied', 'ready'])
+    const winner = claims.findIndex(c => c.kind === 'ready')
+    assert.notEqual((claims[winner].value as { generation: number }).generation, lease.generation)
     stale.child.send({ resume: true }); assert.deepEqual((await stale.next()).value, { denied: 5 }); await stale.exit
     const replacement = contenders[winner]
     replacement.child.send({ release: true }); assert.equal((await replacement.next()).kind, 'done')
@@ -157,6 +171,8 @@ export async function runQualification(base: Config, options: Options = {}) {
     const discovered = await turn<WorkflowExecution[]>('discover', '')
     assert.ok(Array.isArray(discovered)); assert.equal(discovered.length, 5)
     assert.deepEqual(discovered.map(r => r.runId).sort(), ['answer', 'approval', 'crash', 'stale', 'timer'])
+    inject('scenarios-complete')
+    assertDeadline()
     return { pass: true as const, mode: options.fault ? 'controlled-local-injected' : 'provider', limits: LIMITS,
       gaps: ['No general exactly-once effects, global scheduler, sustained load or clock-skew qualification', 'Late receipt protocol remains covered by local standalone tests, not this provider command', 'Expected not-found and conflict responses are included in error totals', 'Bytes are entity bytes, not HTTP/TLS billing bytes; OTel API sink, no exporter qualification'] }
   } finally {
@@ -164,7 +180,7 @@ export async function runQualification(base: Config, options: Options = {}) {
     await Promise.all([...children].map(child => new Promise<void>(r => { child.once('exit', () => r()); interruptedMetricsMayBeIncomplete = true; child.kill('SIGKILL') })))
     try {
       if (reserved) {
-        options.fault?.('cleanup')
+        inject('cleanup')
         // Discover the entire attempt scope BEFORE any deletion. Bound pages,
         // keys, and tokens; fail closed on malformed/escaping discovery.
         const keys: string[] = []; const tokens = new Set<string>(); let token: string | undefined
@@ -183,11 +199,11 @@ export async function runQualification(base: Config, options: Options = {}) {
         for (const Key of keys) await admin.send(new DeleteObjectCommand({ Bucket, Key }))
         const remaining = await admin.send(new ListObjectsV2Command({ Bucket, Prefix: config.prefix, MaxKeys: 1 }))
         assert.equal(remaining.Contents?.length ?? 0, 0); assert.ok(!remaining.IsTruncated)
+        cleanupSucceeded = true
       }
-      cleanupSucceeded = true
     } finally {
       admin.destroy()
-      options.observe?.({ attempt, cleanupSucceeded, records, adminMetrics: record.snapshot(), totalLatencyMs: performance.now() - start, interruptedMetricsMayBeIncomplete })
+      options.observe?.({ attempt, cleanupStatus: cleanupSucceeded ? 'verified-empty' : reserved ? 'unverified-cleanup-failed' : 'unverified-no-authority', cleanupSucceeded, records, adminMetrics: record.snapshot(), totalLatencyMs: performance.now() - start, interruptedMetricsMayBeIncomplete })
     }
   }
 }

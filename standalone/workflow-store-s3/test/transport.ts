@@ -183,6 +183,7 @@ export async function localS3() {
     throttlePut: () => {
       throttleNextPut = true
     },
+    failGet: () => { failNextGet = true },
     racePuts: (first: 'checkpoint' | 'heartbeat') => {
       firstPut = first
     },
