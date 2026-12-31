@@ -18,6 +18,15 @@ assert.equal(typeof store.createRun, 'function')
 const workflow = createWorkflow({ id: 'consumer', version: 'v1' }).handler(ctx => ctx.step('typed', () => 42))
 assert.equal(workflow.id, 'consumer')
 assert.equal(typeof claimSingleRun, 'function')
+// Type-check the additive renewal/cancellation API using installed declarations.
+async function renewalConsumer(store: S3WorkflowStore) {
+  const worker = await claimSingleRun(store, { runId: 'typed', owner: 'host', leaseMs: 60000,
+    autoRenew: { intervalMs: 10000 } })
+  const signal: AbortSignal = worker.signal
+  await worker.protect(async cooperative => { assert.equal(cooperative, signal); return 42 })
+  await worker.release()
+}
+void renewalConsumer // No service access in this declaration smoke test.
 const require = createRequire(import.meta.url)
 for (const [name, version] of [['workflow-core', '0.0.5'], ['workflow-runtime', '0.0.4']]) {
   assert.match(await realpath(require.resolve(`@tanstack/${name}`)), new RegExp(`node_modules/\\.pnpm/@tanstack\\+${name}@${version}(?:_|/)`))

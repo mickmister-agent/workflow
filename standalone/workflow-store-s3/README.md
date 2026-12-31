@@ -76,11 +76,73 @@ preclaims then reclaims. Unfenced protected writes fail closed. Instead use the
 explicit `claimSingleRun` API, which uses exported `createRunStoreAdapter` and
 `runWorkflow` and binds the exact successful claim in its closure. There is no
 global worker/sweep implementation. Host owns discovery, concurrency limits,
-lease duration, and calling `heartbeat()` when necessary. Claim methods on the
+lease duration, and either calling `heartbeat()` when necessary or opting into
+per-drive renewal. Claim methods on the
 raw administrative store are retained, not advertised as a compatible upstream
 runtime scheduler. `drive()` always attempts generation-aware release, including
 on workflow identity mismatch. A claimed worker never driven must be released
 explicitly with `release()`.
+
+### Opt-in renewal for long single-run callbacks
+
+Manual mode remains the default. To renew during `drive()`:
+
+```ts
+const worker = await claimSingleRun(store, {
+  runId: 'run-1', owner: 'unique-worker-id', leaseMs: 60_000,
+  autoRenew: { intervalMs: 10_000 },
+})
+// Inside workflow callbacks, wrap every protected model/tool/effect call:
+// await worker.protect(signal => modelOrToolCall({ signal }))
+// worker.signal is also available for host-level cooperative cancellation wiring.
+await worker.drive(workflow)
+```
+
+Renewal uses the existing generation-aware heartbeat, with one recursive timeout,
+not a scheduler, sweep, extra claim or retry loop. It starts only inside the one
+`drive()`, never while an unused claim is waiting. An unused worker still needs
+explicit `release()`. The positive finite interval must be shorter than the
+lease (and fit a Node timeout). Renewal ticks are scheduled **after** the previous
+renewal completes, so this is not a fixed wall-clock cadence.
+
+All worker-owned checkpoint/event writes and manual/automatic heartbeats share a
+FIFO for the entire GET / persisted pacing / conditional PUT operation. This
+avoids invalidating our own snapshots; it does not serialize independent admin
+clients or make conflicts safe to retry. Choose a lease with ample room for the
+interval **plus queued paced writes, network latency and event-loop delay**.
+Short leases/slow storage can still expire. Expiry is watched independently
+while auto-renew is active, so even a stalled renewal aborts cooperative work.
+
+The first failed mutation, failed protected ownership read, observed ownership
+loss or local expiry latches failure, stops renewal, aborts `worker.signal`, and
+denies later protected work/writes. `protect` supplies that same `AbortSignal` to
+its callback; existing zero-argument callbacks continue to compile. Callers must
+actually pass the signal to their model/tool clients. Manual mode has no renewal
+or background expiry timer; `protect()` still checks the persisted lease expiry,
+and manual heartbeat expiry/generation checks remain the store's responsibility.
+
+Every drive exit (finish, pause, error, identity mismatch) and explicit release
+stops both timers, closes the worker to new work, aborts its signal and waits for
+queued/in-flight mutations before generation-aware release. Release is idempotent;
+a failed release is reported, not retried. Timers are unreferenced; they do not
+keep an otherwise idle Node process alive. No transport deadline is added: a
+hung storage request can delay release until the host's configured SDK timeout.
+The final success path rechecks latched failure after draining renewal, because
+native core can swallow storage errors. Closed workers cannot be reused.
+
+This is cooperative cancellation, **not rollback**: a signal cannot undo external
+effects, force an arbitrary callback to return, or atomically fence a remote
+receiver. An uncooperative callback can delay `drive()` returning after expiry.
+Ownership loss without a protected call is detected at the next heartbeat (or
+expiry), not via push notification. Receiver idempotency/fencing remains required.
+
+Consumer consideration (not changed here):
+`gh-agentic-workflows/experiments/remote-composition-protocol/src/development-pilot/pilot.ts`
+already forwards a host signal to `openCodePlugin`, operation cancellation, and
+`checkFixture`. A future S3-host integration should compose the worker signal with
+that host signal, wrap each protected `turn`/check/effect, and explicitly decide
+how post-failure interviews acquire authority; it must not reuse the failed
+worker for those follow-ups. Its current in-memory runtime is unchanged.
 
 The source port retains conditional GET/PUT publication, generation fencing,
 exact durable inbox, native timer obligation in the pause publication, persisted
@@ -129,7 +191,8 @@ this boundary is **not** protected. This is not an engine cancellation hook or a
 bridge: it cannot cancel already-issued work, provide an atomic transaction with
 an external service, or stop an arbitrary handler. A lease check can race with
 subsequent expiry/takeover; receiver-side fencing/idempotency remains necessary.
-Choose a sufficient lease and heartbeat policy for callback durations.
+Choose a sufficient lease and heartbeat policy for callback durations; the
+opt-in renewal above adds cooperative abort, not forced cancellation.
 
 A callback result whose checkpoint failed remains **unknown**, not magically
 recovered. Do not blindly replay side effects. The native late-confirmation test
@@ -143,8 +206,13 @@ not an extra adapter product API or general exactly-once guarantee.
 
 ## Verification at this increment
 
-`pnpm run typecheck`, build, **8 compiled tests**, and separately installed
-compiled consumer pass. The unchanged research reproduction also passes all
+`pnpm run typecheck`, build, **14 compiled tests** (8 existing + 6 renewal), and
+separately installed compiled consumer pass. The added loopback SDK tests cover
+callback survival past the initial lease, actual not-claimable competitor denial,
+both heartbeat-first and checkpoint-first overlap, failed renewal, expiry while
+renewal is stalled, stale takeover, release draining, mismatch/unused teardown,
+manual mode and latched ownership loss. Each teardown checks no further requests
+over 1500ms. Request totals are logged, not billing projections. The unchanged research reproduction also passes all
 **10 tests**, including its intentional old-adapter typecheck failure and byte
 comparison of all 20 published source files against upstream `30511ad`.
 The standalone build itself has **no expected/hidden type failures**.
@@ -157,6 +225,12 @@ The standalone build itself has **no expected/hidden type failures**.
 | Late confirmation across three independent compiled workers | 53 | 26 | 2 |
 | Approval admission + fresh-process native recovery | 31 | 13 | 1 |
 | Native timer pause / explicit due admission / completion | 31 | 14 | — |
+| Auto-renew long callback + heartbeat-first overlap + competitor | 24 | 14 | 1 |
+| Checkpoint-first overlap + queued heartbeat | 14 | 8 | 1 |
+| Auto-renew 503 + cooperative abort + denied continuation | 12 | 5 | 2 |
+| Stalled renewal expiry + takeover + stale release | 12 | 5 | 2 |
+| In-flight release + unused/mismatched worker teardown | 16 | 9 | 1 |
+| Manual heartbeat + latched ownership loss | 7 | 4 | 1 |
 
 Failures count expected initial 404s, injected errors and conflicts. SDK retries
 are disabled. Late-confirmation receiver traffic is **one PUT, three GETs, one
@@ -172,7 +246,7 @@ recovery, not service/machine power-loss durability.
 
 ## Explicitly missing / not qualified
 
-* No global sweep/discovery, automatic heartbeats, continuous timer driver,
+* No global sweep/discovery, ambient heartbeats outside an explicit drive, continuous timer driver,
   automatic schedule materialization or deployment/authorization integration.
   Raw bounded timer/schedule methods are ported, but only the explicit native
   timer path is exercised here; broad schedule behavior is not newly qualified.

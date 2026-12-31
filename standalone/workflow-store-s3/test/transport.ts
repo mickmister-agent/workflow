@@ -13,6 +13,7 @@ export async function localS3() {
     at: number
   }> = []
   let serial = 0
+  let heldPut: { entered: () => void; wait: Promise<void> } | undefined
   let truncateNextList = false
   let listFault: 'escape' | 'repeat' | 'overflow' | undefined
   let failDelete = false
@@ -103,6 +104,12 @@ export async function localS3() {
         if (holdGets === 0) held.splice(0).forEach((f) => f())
       } else respond()
     } else if (req.method === 'PUT') {
+      if (heldPut) {
+        const gate = heldPut
+        heldPut = undefined
+        gate.entered()
+        await gate.wait
+      }
       if (firstPut) {
         await new Promise<void>((resume) => {
           putWaiters.push({
@@ -172,6 +179,14 @@ export async function localS3() {
     objects,
     attempts,
     endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    holdPut: () => {
+      let entered!: () => void
+      let release!: () => void
+      const reached = new Promise<void>(resolve => { entered = resolve })
+      const wait = new Promise<void>(resolve => { release = resolve })
+      heldPut = { entered, wait }
+      return { reached, release }
+    },
     truncateList: () => {
       truncateNextList = true
     },
