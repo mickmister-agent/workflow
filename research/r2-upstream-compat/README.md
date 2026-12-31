@@ -28,17 +28,19 @@ source files. `vd-disposable` was unavailable, so the script owns and removes on
 its `mktemp` directory. No cloud, publishing, permissions, or production files.
 
 The run intentionally **expects** the unchanged adapter's TypeScript compilation
-to fail; behavioral exploration uses tsx transpilation. This is not a successful
-adapter build. `boundary.ts` uses explicit `any` as an experimental structural
+to fail; historical behavioral exploration uses tsx transpilation. The new s3-09
+worker's entire import graph separately passes strict compilation (see below).
+This is not a successful unchanged-adapter build. `boundary.ts` uses explicit `any` as an experimental structural
 bridge to the adapter's additional public methods/fields; it does not imply that
 upstream exports those types. A distributable adapter would need its own typed
 extensions instead of importing fork-only `PendingRunDelivery`/`RunWriteFence`.
 
 ## Observed results
 
-Extended full run: **9 tests passed, 0 failed**, approximately 73 seconds of tests
-plus installation/typecheck. Tests are sequential and use real wall time, actual
-AWS SDK serialization/signing and loopback HTTP conditional PUTs. The transport
+s3-08 full run: **9 tests passed, 0 failed**, approximately 73 seconds of tests
+plus installation/typecheck. The s3-09 increment below preserves these nine probes
+and adds a tenth; final full run: **10 passed, 0 failed**, approximately 105 seconds.
+Tests are sequential and use real wall time, actual AWS SDK serialization/signing and loopback HTTP conditional PUTs. The transport
 is controlled, not an R2 emulator certification. Only fixed local dummy credentials
 are used. No test output/captures are committed.
 
@@ -200,3 +202,160 @@ payload equivalence are unqualified. This is **not general exactly-once**.
 
 Only experiment files belong in this commit; the parent task owns integration
 and any upstream proposal.
+
+## s3-09: native nonterminal quarantine and late authoritative receipt
+
+Read s3-08's actual reviewer final text in `reviewer.jsonl`, not its assignment
+in `reviewer.md`. Its experiment-only approval identified native terminalization
+of unknown results and incomplete executable typing as remaining gaps. This new
+path addresses those two gaps **in a bounded public-core experiment**, not by
+claiming the old fork adapter is now compatible.
+
+### New executable path (no bridge)
+
+`paused-child.ts` imports only official package exports and these experiment
+modules: `native-store.ts`, `paused-action.ts`, and `protected-action.ts` (the
+existing HTTP receiver client/types). It does **not** import `boundary.ts`, the
+extracted fork adapter, or a private engine module. All of this worker's actual
+transitive TypeScript graph compiles with:
+
+```sh
+pnpm exec tsc --noEmit --strict --target es2022 --module nodenext \
+  --allowImportingTsExtensions native-store.ts paused-action.ts paused-child.ts
+```
+
+No `skipLibCheck` in this compile command, and no explicit `any`, type assertions,
+or compatibility casts in this graph. JSON is decoded from `unknown` with runtime
+checks. Package versions, lockfile, identity assertions and all-20-source-file byte comparisons remain
+unchanged. No official package is modified.
+
+`native-store.ts` directly implements exported **core `RunStore`**, a materially
+smaller contract than runtime `WorkflowExecutionStore`. Each run is an S3 object
+containing state and native event history, updated with ETag conditional PUTs.
+This is a small new experimental store, **not** the unchanged adapter, an engine,
+a scheduler, or a typed implementation of the runtime's lease/schedule interface.
+The test coordinator invokes public `runWorkflow` once per independent child;
+there is no background recovery scheduler.
+
+`paused-action.ts` returns an ordinary `ActionStatus` discriminated union from
+`ctx.step('external-effect', ...)`. Missing/failed/mismatched receipts produce
+`{ status: 'unresolved', key }`, not an exception. An immutable conditional S3
+intent permits at most the first send; all later attempts perform lookup only.
+Positive receipts must match the exact identity and `applied === 1`.
+
+Outside that step, the handler persists a separate typed lookup result and calls
+native `ctx.waitForEvent('receipt-available', { id: 'receipt-wake-N' })` when
+unresolved. Each wake is followed by a **new receiver lookup** inside a new native
+step. The signal payload is deliberately forged in every test and ignored. The
+numbered lookup checkpoints preserve deterministic wait progression on replay;
+a previously unresolved checkpoint is not retroactively rewritten. The original
+action checkpoint remains unresolved in history, and the eventual positive
+lookup and native `RUN_FINISHED` explain completion. No synthetic events or
+manual run-state repairs are used.
+
+An unresolved handler cannot reach `subsequent-authorized`. A deliberate direct
+attempt at another protected action is also denied by a per-drive gate, restored
+from the unresolved branch on replay before the attempt. No subsequent intent is
+created. This only protects calls routed through this protocol: arbitrary handler
+side effects and independently constructed protocol instances are not fenced.
+
+### Actual independent-process proof
+
+`paused-recovery.test.ts` runs **15 separate worker processes**, each ending in
+real SIGKILL (the first has no report). The first receiver PUT fsyncs effect plus
+receipt, then arms the transport to return 503 for the next S3 checkpoint PUT.
+The store's explicit interruption callback kills that worker **inside the failed
+write**, before core can terminalize it or continue the handler. This is stronger
+than the earlier post-drive death cut, but still a deliberate host failure policy,
+not native engine persistence-error handling. The initial durable state is
+`running`, with zero events and one immutable intent; the applied effect is not
+in a workflow checkpoint.
+
+The receiver service is closed and recreated against the same fsynced directory.
+A fresh worker sees an existing intent, does GET only, receives no receipt, and
+writes its own native unresolved checkpoints and paused state. Further fresh
+processes prove:
+
+* No signal leaves the run paused at the original native wait.
+* A wrong native target leaves persisted history unchanged.
+* Missing receipt, wrong receipt identity (even with `applied: 1`), matching
+  identity with `applied: 0`, and HTTP 503 lookup each advance only to another
+  native pause. Forged positive signal payloads do not authorize continuation.
+* Duplicate signals to each previous wait cannot resolve the new wait or change
+  its history. These are rejected/no-op attempts, not a durable delivery inbox.
+* A restarted receiver finally exposes the late authoritative receipt. A wake
+  makes one new GET, completes a positive native lookup step, permits the later
+  protected workflow branch, and reaches actual persisted `finished` status and
+  exactly one `RUN_FINISHED`.
+* Terminal duplicate delivery and another fresh recovery do not alter state or
+  history. There is one original action `STEP_FINISHED`, one applied receiver
+  effect, and one receiver PUT over the entire scenario (all seven later
+  receiver requests are GETs).
+
+Assertions preserve original run ID, workflow ID/version, input, creation time,
+immutable intent bytes/ETag, and the complete append-only history prefix. They
+also check no `STEP_FAILED`/`RUN_ERRORED` and no later protected step while paused.
+The receiver's disk survives service restart; its HTTP server and the controlled
+S3 transport live in the parent test process, not independent service processes.
+This is worker-process crash recovery, not power-loss or real R2 certification.
+
+### Measured requests
+
+Final complete reproduction: **10 passed, 0 failed**, approximately 105 seconds
+of tests plus installation and both expected-failure/strict-success typechecks.
+All nine prior probes are unchanged and pass. One intermediate extra identity
+assertion mistakenly JSON-decoded an intent that already contains the identity
+string; it was corrected to compare the exact stored string, then the whole
+suite was rerun successfully.
+
+New scenario measured S3 operations (SDK retries disabled; failures include three
+initial 404s and one injected 503):
+
+| Phase | GET | PUT | HTTP >=400 |
+| --- | ---: | ---: | ---: |
+| Initial applied effect / checkpoint 503 / immediate death | 4 | 3 | 4 |
+| Fresh recovery with missing receipt | 12 | 5 | 0 |
+| Fresh recovery without a signal | 9 | 3 | 0 |
+| Wake with missing receipt | 11 | 5 | 0 |
+| Wake with wrong receipt key | 11 | 5 | 0 |
+| Wake with invalid applied value | 11 | 5 | 0 |
+| Wake with failed lookup | 11 | 5 | 0 |
+| Wake with late positive receipt / native finish | 11 | 6 | 0 |
+| **Entire scenario including wrong/duplicate/terminal attempts** | **110** | **37** | **4** |
+
+The test logs both phase and full-scenario totals, plus every receiver request.
+The protocol makes one initial intent GET and conditional PUT, one intent GET
+on replay after checkpoint loss, and seven total receiver GETs (including the
+initial recovery and first reconciliation lookup). No intent updates or lists.
+The bounded core store deliberately performs fresh GET/CAS per native operation;
+these are not optimized adapter costs or projected R2 billing.
+
+### Public type and operational limits
+
+The unchanged fork adapter still fails the original official-runtime typecheck
+(`PendingRunDelivery`, `RunWriteFence` and claim-generation/inbox contract gaps).
+The old bridge remains solely in the old executable probes. This increment does
+not disguise those incompatibilities with casts or claim a successful runtime
+adapter build. Instead the complete new worker is typed to an actually exported
+core contract, at the cost of explicitly excluding runtime leases/discovery.
+
+The new core store accepts only this workflow's event vocabulary, preserves
+`waitingFor` but does not round-trip the optional `awaiting` array, supports only
+versioned runs, and intentionally refuses deletion/unsupported events. CAS is
+not callback ownership fencing. It has no lease, heartbeat, shared worker runtime,
+inbox, schedule, queue, timer, compaction, or concurrent-driver qualification.
+Only sequential drives of the same run are tested. Nonterminal pausing works
+with **healthy persistence**; during persistence failure the explicit fail-stop
+host is necessary to avoid upstream's application-error classification. This
+policy is unsuitable for an in-process multi-tenant runtime without a different
+isolation/interruption contract.
+
+A receipt arriving without any later wake does not resume execution. No
+availability claim is made for the intent-before-send crash cut, lost intent
+acknowledgments, ambiguous receiver outcomes, stale callbacks, malicious receiver
+state, receipt expiry, workflow/namespace drift, or a receipt lookup whose own
+checkpoint is lost. The receiver's effect/receipt atomicity and authoritative
+retention remain application obligations. This proves a safe bounded native
+pause-and-reconcile workflow, **not general exactly-once or a deployable
+standalone adapter**. Parent owns integration; no cloud, publication, tags, or
+push are part of this increment.

@@ -6,7 +6,7 @@ repo=$(git -C "$here" rev-parse --show-toplevel)
 # the directory created here; never use a sibling worktree's node_modules.
 consumer=$(mktemp -d "${TMPDIR:-/tmp}/tanstack-r2-compat.XXXXXX")
 trap 'rm -rf -- "$consumer"' EXIT
-cp "$here"/{package.json,pnpm-lock.yaml,boundary.ts,experiment.test.ts,admit-child.ts,protected-action.ts,action-contract.ts,action-child.ts,action-recovery.test.ts} "$consumer/"
+cp "$here"/{package.json,pnpm-lock.yaml,boundary.ts,experiment.test.ts,admit-child.ts,protected-action.ts,action-contract.ts,action-child.ts,action-recovery.test.ts,native-store.ts,paused-action.ts,paused-child.ts,paused-recovery.test.ts} "$consumer/"
 printf 'packages: []\n' > "$consumer/pnpm-workspace.yaml"
 printf 'registry=https://registry.npmjs.org\nstore-dir=/var/tmp/vibe-kanban/worktrees/.pnpm-store\ncache-dir=/home/vkuser/.cache/pnpm\n' > "$consumer/.npmrc"
 git -C "$repo" show 8f1afda5fc63f4b59fe566eee68171a794fe75e5:packages/workflow-store-s3/src/index.ts > "$consumer/adapter.ts"
@@ -33,4 +33,7 @@ grep -F "has no exported member 'RunWriteFence'" type-errors.txt
 # The new application protocol compiles strictly against official exports. The
 # historical adapter/bridge remain deliberately excluded, not cast into validity.
 pnpm exec tsc --noEmit --strict --skipLibCheck --target es2022 --module nodenext --allowImportingTsExtensions protected-action.ts action-contract.ts
-node --import tsx --test --test-concurrency=1 experiment.test.ts action-recovery.test.ts
+# Entire NEW executable import graph, not merely a compile-only fixture. The
+# fork adapter/boundary are not reachable from paused-child.ts.
+pnpm exec tsc --noEmit --strict --target es2022 --module nodenext --allowImportingTsExtensions native-store.ts paused-action.ts paused-child.ts
+node --import tsx --test --test-concurrency=1 experiment.test.ts action-recovery.test.ts paused-recovery.test.ts
