@@ -206,7 +206,7 @@ not an extra adapter product API or general exactly-once guarantee.
 
 ## Verification at this increment
 
-`pnpm run typecheck`, build, **14 compiled tests** (8 existing + 6 renewal), and
+`pnpm run typecheck`, build, **16 compiled tests** (8 existing + 8 renewal/reentry), and
 separately installed compiled consumer pass. The added loopback SDK tests cover
 callback survival past the initial lease, actual not-claimable competitor denial,
 both heartbeat-first and checkpoint-first overlap, failed renewal, expiry while

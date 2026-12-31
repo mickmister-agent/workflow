@@ -39,10 +39,14 @@ test('fresh OS processes, injected resolution loss, bounded cleanup and exact OT
   s3.objects.set('qualification/local/sibling/keep', { body: 'keep', etag: '"keep"' })
   s3.objects.set('production/keep', { body: 'keep', etag: '"keep"' })
   try {
-    let accounting: { records: Array<{ metrics: Metric[] }>; adminMetrics: Metric[]; cleanupSucceeded: boolean } | undefined
+    let accounting: { records: Array<{ action: string; metrics: Metric[] }>; adminMetrics: Metric[]; cleanupSucceeded: boolean } | undefined
     const output = await qualificationReport(config(s3.endpoint), { fault: phase => { if (phase === 'admission') s3.losePut(); if (phase === 'resolution') s3.interruptResolution() }, observe: a => { accounting = a } })
     assert.equal(output.pass, true, JSON.stringify(output))
     assert.ok(accounting?.cleanupSucceeded)
+    // The ready snapshot must be replaced by the final long-drive accounting.
+    const longRecords = accounting.records.filter(r => r.action.endsWith(':long'))
+    assert.equal(longRecords.length, 1)
+    assert.ok(total(longRecords[0].metrics, 'workflow.s3.request.attempts') > 10)
     const metrics = [...accounting.adminMetrics, ...accounting.records.flatMap(r => r.metrics)]
     assert.equal(total(metrics, 'workflow.s3.request.attempts'), s3.attempts.length)
     assert.equal(total(metrics, 'workflow.s3.request.bytes', 'sent'), s3.attempts.reduce((n, a) => n + a.bytes, 0))
@@ -198,6 +202,12 @@ test('full provider CLI over controlled HTTPS loopback, success and failure capt
     assert.equal(success.code, 0, success.output)
     const successCapture = JSON.parse(await readFile(path, 'utf8'))
     assert.equal(successCapture.pass, true); assert.equal(successCapture.cleanupStatus, 'verified-empty')
+    const metrics = [...successCapture.adminMetrics, ...successCapture.records.flatMap((r: { metrics: Metric[] }) => r.metrics)] as Metric[]
+    assert.equal(total(metrics, 'workflow.s3.request.attempts'), s3.attempts.length)
+    assert.equal(total(metrics, 'workflow.s3.request.bytes', 'sent'), s3.attempts.reduce((n, a) => n + a.bytes, 0))
+    assert.equal(total(metrics, 'workflow.s3.request.bytes', 'received'), s3.attempts.reduce((n, a) => n + a.receivedBytes, 0))
+    assert.equal(total(metrics, 'workflow.s3.request.errors'), s3.attempts.filter(a => a.status >= 400 || a.status === 0).length)
+    assert.equal(successCapture.records.filter((r: { action: string }) => r.action.endsWith(':long')).length, 1)
     assert.equal((await stat(path)).mode & 0o777, 0o600); assert.equal(s3.objects.size, 0)
     failReservation = true
     const failurePath = join(dir, 'failure.json'); const failure = await cli(failurePath)

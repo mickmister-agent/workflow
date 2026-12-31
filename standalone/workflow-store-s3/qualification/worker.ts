@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { metrics } from '@opentelemetry/api'
 import { createWorkflow } from '@tanstack/workflow-core'
 import { createS3WorkflowStore, claimSingleRun, S3StoreConflictError } from '@candidate/workflow-store-s3'
@@ -77,6 +78,23 @@ process.once('message', async ({ config, action, runId, mode, value }: Command) 
         await worker.release(); assert.deepEqual(await store.loadRun(runId), before)
         await done({ denied: 5 })
       }
+    } else if (action === 'long') {
+      const worker = await claimSingleRun(store, { runId, owner: `process-${process.pid}`, leaseMs: 15000, autoRenew: { intervalMs: 3000 } })
+      const initial = await store.loadRun(runId); assert.ok(initial?.lease)
+      const workflow = createWorkflow({ id: workflowId, version: 'v1' }).handler(ctx =>
+        ctx.step('long-turn', () => worker.protect(async signal => {
+          // Register before ready: the parent releases this callback only after
+          // original expiry, persisted renewal and independent claim denial.
+          const resumed = once(process, 'message', { signal })
+          await send({ kind: 'ready', value: initial.lease, metrics: record.snapshot() })
+          await resumed
+          worker.assertHealthy()
+          return { renewed: true }
+        })))
+      assert.equal((await worker.drive(workflow))?.status, 'finished')
+      const completed = await store.loadRun(runId)
+      assert.equal(completed?.lease, undefined)
+      await done({ status: completed?.status, released: true })
     } else if (action === 'drive' || action === 'crash') {
       const worker = await claimSingleRun(store, { runId, owner: `process-${process.pid}`, leaseMs: action === 'crash' ? 8000 : 60000 })
       const workflow = createWorkflow({ id: workflowId, version: 'v1' }).handler(async ctx => {

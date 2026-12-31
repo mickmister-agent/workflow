@@ -71,7 +71,14 @@ No exporter or tracing backend is configured. Do not publish captures as artifac
   stale release must leave the replacement unchanged. Final release is accounted.
 * Persists a native timer, explicitly admits one due timer, drives to completion.
   There is no synthetic future clock, automatic sweep or continuous timer driver.
-* Runs **one** bounded run discovery and verifies exactly its five owned runs.
+* Drives one gated long-turn step with compiled `claimSingleRun` opt-in renewal
+  (15-second lease, 3-second renewal interval). Uses real time, waits beyond the
+  original expiry, inspects a still-running run with the same owner/generation and
+  a renewed, still-live expiry, then requires explicit denial of an independent
+  competing claim before allowing the callback to finish. Verifies exact output,
+  one step/finish, history prefix and released lease. No manual heartbeat or extra
+  discovery is used. Slow storage/queued writes can still expire and fail the run.
+* Runs **one** bounded run discovery and verifies exactly its six owned runs.
 * Kills/reaps remaining children before cleanup. Fully discovers only the reserved
   UUID subtree, validates every key/token and all bounds, then deletes discovered
   keys once, marker last. Any discovery anomaly prevents **all** deletion. Any
@@ -107,13 +114,13 @@ The OTel API sink records count/sum/min/max, not percentile samples or backend s
 
 ## Hard bounds (not a target spend)
 
-* Five run documents plus reservation, default **1 MiB/document**, full rewrites.
+* Six run documents plus reservation, default **1 MiB/document**, full rewrites.
 * Persisted minimum PUT spacing **1,100 ms**; no provider-wide limiter guarantee.
 * **16** objects maximum per adapter discovery; timer and run discovery each run
   once. SDK pagination may require multiple list requests; no redundant sweep.
 * At most **45** worker processes/turns, **180 actual HTTP attempts per child**,
   **100 admin attempts**, hence a conservative absolute ceiling of **8,200 HTTP
-  attempts**. Normal controlled run is about 240 attempts, not thousands. Each
+  attempts**. Normal controlled run is about 280 attempts, not thousands. Each
   child has its own budget; failure stops scenario progress, never retries a turn.
 * **10 seconds** per HTTP attempt (including body abort), **90 seconds** per child,
   **10 minutes** scenario deadline. Cleanup has its separate bounded admin budget;
@@ -138,13 +145,17 @@ cleanup discovery, sanitized post-reservation failure capture, no destructive re
 committed/lost reservation acknowledgment with untouched residue and no authority,
 overall deadline kills and final captures (including a deadline after all scenarios),
 and rejection of arbitrary transport failures as competing-claim evidence.
+The long-turn's final metrics replace its ready snapshot; full injected-run and
+successful CLI accounting match actual HTTP attempts, entity bytes and errors,
+including admin reservation and verified cleanup.
 They also cover **the actual provider CLI** against an
 ephemeral controlled HTTPS loopback proxy (private CA), both success and failure.
 No environment bypass for HTTP, shortened leases, faults or TLS verification is
 provided by the provider CLI. Temp keys/certificates/captures are owned and removed.
 
-The complete injected local run measured **242 attempts, 62,809 sent entity bytes,
-178,251 received entity bytes, 8 errors** in the correction run. Values vary with timestamps,
+The complete six-run injected local scenario measured **287 attempts, 71,781 sent
+entity bytes, 196,739 received entity bytes, 10 errors** with long-turn renewal.
+Current totals are logged by the test. Values vary with timestamps,
 ETags, lease/claim races and process timing; tests assert actual accounting equality,
 not those fixed totals. Controlled injected failures are labeled
 `controlled-local-injected`; CLI output is labeled `provider`, even when its endpoint
