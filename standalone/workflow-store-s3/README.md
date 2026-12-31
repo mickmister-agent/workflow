@@ -10,6 +10,14 @@ fallback packages, and research remain unchanged.
 This is a bounded Node candidate, **not production/R2 qualification**. Nothing
 here publishes, tags, connects to cloud services, or installs scripts.
 
+## Opt-in provider qualification
+
+See [qualification/README.md](qualification/README.md) for the maintained strictly
+compiled, consent-gated provider command, exact limits and local safety tests.
+It uses this package's export and official npm dependencies only. Agents run
+loopback tests only; parent reviews and runs provider code under Varlock. Local
+success is not R2/provider qualification and does not change the limits below.
+
 ## Reproduce
 
 Use the machine `pnpm` (10.33.2) from this directory:

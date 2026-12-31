@@ -14,6 +14,8 @@ export async function localS3() {
   }> = []
   let serial = 0
   let truncateNextList = false
+  let listFault: 'escape' | 'repeat' | 'overflow' | undefined
+  let failDelete = false
   let loseNextPut = false
   let throttleNextPut = false
   let conflictNextPut = false
@@ -67,6 +69,12 @@ export async function localS3() {
         return
       }
       const prefix = url.searchParams.get('prefix') ?? ''
+      if (listFault) {
+        res.setHeader('content-type', 'application/xml')
+        const keys = listFault === 'escape' ? ['outside/keep'] : listFault === 'overflow' ? Array.from({ length: 33 }, (_, i) => `${prefix}${i}`) : []
+        end(`<ListBucketResult><IsTruncated>${listFault === 'repeat'}</IsTruncated>${listFault === 'repeat' ? '<NextContinuationToken>same</NextContinuationToken>' : ''}${keys.map(k => `<Contents><Key>${xml(k)}</Key></Contents>`).join('')}</ListBucketResult>`)
+        return
+      }
       const all = [...objects.keys()].filter((k) => k.startsWith(prefix)).sort()
       const start = Number(url.searchParams.get('continuation-token') ?? 0)
       const max = Math.min(2, Number(url.searchParams.get('max-keys') ?? 1000))
@@ -153,6 +161,7 @@ export async function localS3() {
       res.setHeader('etag', etag)
       end()
     } else if (req.method === 'DELETE') {
+      if (failDelete) return error(503, 'SlowDown')
       objects.delete(key)
       res.statusCode = 204
       end()
@@ -166,6 +175,8 @@ export async function localS3() {
     truncateList: () => {
       truncateNextList = true
     },
+    faultList: (fault: 'escape' | 'repeat' | 'overflow') => { listFault = fault },
+    failDelete: () => { failDelete = true },
     losePut: () => {
       loseNextPut = true
     },

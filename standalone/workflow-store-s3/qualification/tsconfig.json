@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "NodeNext", "moduleResolution": "NodeNext",
+    "strict": true, "noEmitOnError": true, "rootDir": "..", "outDir": "../qualification-dist"
+  },
+  "include": ["*.ts", "../test/transport.ts"]
+}

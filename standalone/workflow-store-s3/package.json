@@ -8,7 +8,10 @@
   "files": ["dist"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/tsconfig.json --noEmit && tsc -p qualification/tsconfig.json --noEmit",
+    "qualification:build": "pnpm run build && tsc -p qualification/tsconfig.json",
+    "qualification:test": "pnpm run qualification:build && node --test --test-concurrency=1 qualification-dist/qualification/*.test.js",
+    "qualify:provider": "node qualification-dist/qualification/cli.js",
     "test": "pnpm run build && tsc -p test/tsconfig.json && node --test --test-concurrency=1 test-dist/*.test.js"
   },
   "dependencies": {
