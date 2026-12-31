@@ -1,0 +1,187 @@
+# Standalone S3 workflow store candidate (private, not published)
+
+Typed port of `packages/workflow-store-s3/src/index.ts` at approved `428c2b3`,
+using **unmodified official npm `@tanstack/workflow-core@0.0.5` and
+`@tanstack/workflow-runtime@0.0.4`**. This package does not depend on the repository
+workspace, a fork, patches, copied runtime, private engine imports, or the
+research `native-store`/untyped compatibility bridge. The original adapter,
+fallback packages, and research remain unchanged.
+
+This is a bounded Node candidate, **not production/R2 qualification**. Nothing
+here publishes, tags, connects to cloud services, or installs scripts.
+
+## Reproduce
+
+Use the machine `pnpm` (10.33.2) from this directory:
+
+```sh
+pnpm install --ignore-workspace --frozen-lockfile --ignore-scripts
+pnpm run typecheck
+pnpm test
+bash consumer.sh
+```
+
+The package has its own integrity-pinned lock, `private: true`, and public ESM
+exports with emitted declarations. `tsc` uses `strict`, `noEmitOnError`, and
+**no `skipLibCheck`** for both library and executable test graphs. Tests execute
+compiled JavaScript importing the package export, not tsx-transpiled source.
+Resolution checks require the exact official packages under this package's own
+`.pnpm` tree. `consumer.sh` additionally copies only manifest/build products into
+an owned temporary package outside the monorepo, installs it, compiles a separate
+consumer against its declarations, executes it, and removes its temporary tree.
+That extra smoke consumer installs afresh (not frozen); the substantive suite
+uses the committed lock. No node_modules, build products, or captures are tracked.
+
+## Usage and explicit worker boundary
+
+```ts
+import { createWorkflow } from '@tanstack/workflow-core'
+import { createS3WorkflowStore, claimSingleRun } from '@candidate/workflow-store-s3'
+
+const store = createS3WorkflowStore({
+  bucket: 'private-bucket', prefix: 'dedicated/', conditionalWrites: true,
+  client: { region: 'auto', endpoint: 'https://your-qualified-endpoint' },
+})
+const workflow = createWorkflow({ id: 'example', version: 'v1' })
+  .handler(ctx => ctx.waitForEvent('answer', { id: 'answer' }))
+await store.createRun({ runId: 'run-1', workflowId: workflow.id,
+  workflowVersion: workflow.version, input: {}, now: Date.now() })
+const worker = await claimSingleRun(store, {
+  runId: 'run-1', owner: 'unique-worker-id', leaseMs: 60_000,
+})
+await worker.drive(workflow) // one successful claim and one drive only
+store.close()
+```
+
+`conditionalWrites: true` acknowledges a **previously qualified** provider; it
+does not itself qualify that provider. Dedicated namespace, no lifecycle deletion
+or independent writers, and the documented size/scan bounds remain required.
+The example does not perform any cloud request during tests.
+
+`types.ts` owns the additional `RunWriteFence`, generation and exclusive pending
+envelope types. It derives method arguments from official public store types,
+not a copied runtime declaration. The resulting store is structurally assignable
+to official `WorkflowExecutionStore` (checked without casts). **Do not pass it
+directly to `defineWorkflowRuntime`**: upstream does not propagate generations,
+its duplicate delivery fast path does not recover pending inboxes, and its sweep
+preclaims then reclaims. Unfenced protected writes fail closed. Instead use the
+explicit `claimSingleRun` API, which uses exported `createRunStoreAdapter` and
+`runWorkflow` and binds the exact successful claim in its closure. There is no
+global worker/sweep implementation. Host owns discovery, concurrency limits,
+lease duration, and calling `heartbeat()` when necessary. Claim methods on the
+raw administrative store are retained, not advertised as a compatible upstream
+runtime scheduler. `drive()` always attempts generation-aware release, including
+on workflow identity mismatch. A claimed worker never driven must be released
+explicitly with `release()`.
+
+The source port retains conditional GET/PUT publication, generation fencing,
+exact durable inbox, native timer obligation in the pause publication, persisted
+write pacing (default 1100ms), bounds, schedules, tombstones, and OTel transport
+metrics/spans. One correctness tightening: even the **same owner** cannot claim
+an unexpired lease. Owner names are not a way to take over a live generation.
+`close()` is added for SDK lifecycle management.
+
+## Admission is precise, not a delivery promise
+
+Call `deliverSignal` / `deliverApproval` independently of worker execution:
+
+* `delivered` means the exact envelope, workflow version and latest native wait
+  history position were conditionally persisted **before acknowledgment**. It
+  revokes the paused driver's lease, queues recovery, and cannot be overwritten
+  by a second answer. `loadPendingDelivery` survives new clients/processes.
+* `duplicate` means this exact identity AND envelope were already admitted,
+  either pending or consumed. It is not an instruction to skip worker recovery:
+  drive the known run if pending work remains. Changed content under an existing
+  identity throws. A different second answer is not acknowledged.
+* `not-waiting` / `not-found` are **not acknowledgments**. In particular, delivery
+  before the native pause exists is rejected; there is no future-wait mailbox.
+  Caller must retain the answer and explicitly resubmit when a wait exists.
+* Wrong targets and unsupported states do not receive admission. The store
+  requires the exact most recent native awaited event. Event resolution is
+  checked against the admitted envelope and consumes it atomically with native
+  history append. A failed resolution PUT leaves it pending for a fresh worker.
+
+No automatic blind PUT retry exists. Conditional conflicts propagate; ambiguous
+acknowledgments get one revision reconciliation GET, never another mutation.
+An ambiguous **admission** without successful acknowledgment must be queried or
+resubmitted with the identical identity/envelope; do not invent a new ID.
+
+## Persistence interruption and protected work
+
+Official core can swallow storage exceptions and classify them as application
+errors. This candidate's single-drive writes record the **first failure** and
+refuse all later writes, preventing false terminalization in the tested cut.
+`drive()` checks that failure after draining the official iterable and throws.
+It does not kill the process, poison a shared store, or interrupt unrelated runs.
+
+Every protected external effect must go through `worker.protect(() => ...)`,
+including direct calls after catching a failed native step. This checks drive
+health and current lease generation before work. Workflow code that bypasses
+this boundary is **not** protected. This is not an engine cancellation hook or a
+bridge: it cannot cancel already-issued work, provide an atomic transaction with
+an external service, or stop an arbitrary handler. A lease check can race with
+subsequent expiry/takeover; receiver-side fencing/idempotency remains necessary.
+Choose a sufficient lease and heartbeat policy for callback durations.
+
+A callback result whose checkpoint failed remains **unknown**, not magically
+recovered. Do not blindly replay side effects. The native late-confirmation test
+reuses the research's application-specific immutable intent/lookup protocol:
+unknown receipts become typed unresolved step results, then native `waitForEvent`;
+wakes are hints only and forged payloads are ignored. New lookup steps must find
+an authoritative matching receipt before continuing. Intent-before-send can
+sacrifice availability forever; receiver atomicity/retention is an application
+contract, not something the adapter provides. This protocol is a test fixture,
+not an extra adapter product API or general exactly-once guarantee.
+
+## Verification at this increment
+
+`pnpm run typecheck`, build, **8 compiled tests**, and separately installed
+compiled consumer pass. The unchanged research reproduction also passes all
+**10 tests**, including its intentional old-adapter typecheck failure and byte
+comparison of all 20 published source files against upstream `30511ad`.
+The standalone build itself has **no expected/hidden type failures**.
+
+| Standalone scenario (includes verification reads) | GET | PUT | failures |
+| --- | ---: | ---: | ---: |
+| Competing claims + same-owner takeover + denied stale mutations | 11 | 4 | 2 |
+| Reply admission + failed native resolution + fresh-process recovery | 44 | 16 | 2 |
+| Callback success / checkpoint 503 / blocked subsequent protected work / unrelated success | 25 | 12 | 3 |
+| Late confirmation across three independent compiled workers | 53 | 26 | 2 |
+| Approval admission + fresh-process native recovery | 31 | 13 | 1 |
+| Native timer pause / explicit due admission / completion | 31 | 14 | — |
+
+Failures count expected initial 404s, injected errors and conflicts. SDK retries
+are disabled. Late-confirmation receiver traffic is **one PUT, three GETs, one
+applied effect**. Counts are measured/logged by controlled loopback SDK transport,
+not billing projections. Timer test asserts >=1000ms spacing between PUTs.
+Tests assert immutable history prefix, one native finish, no forged result,
+pending-envelope preservation after failed resolution, exact nested reply and
+approval output, all stale mutation paths (append/state/timer/heartbeat/release),
+and single-generation ownership. SIGKILL occurs after each child result; pending
+recovery starts in a different process. No fresh process inherits a live worker
+closure. The parent transport/receiver remain alive: this is remote-store worker
+recovery, not service/machine power-loss durability.
+
+## Explicitly missing / not qualified
+
+* No global sweep/discovery, automatic heartbeats, continuous timer driver,
+  automatic schedule materialization or deployment/authorization integration.
+  Raw bounded timer/schedule methods are ported, but only the explicit native
+  timer path is exercised here; broad schedule behavior is not newly qualified.
+* No arbitrary parallel/in-flight callback cancellation or exactly-once external
+  work. No automatic reconciliation policy for an ordinary failed checkpoint.
+* No general pre-wait mailbox. Early answers must remain with the sender until
+  admitted. No promise that a late receipt resumes without another wake.
+* No exhaustive crash-cut coverage (especially resolution-committed/state-save
+  loss, lookup-checkpoint loss and release failure), receiver disk restart in
+  this new suite, or multi-process service/machine failure. Existing research
+  covers additional cuts but does not confer those guarantees on this package.
+* No real R2/S3 provider, network partition, Cloudflare Worker bundling, corrupted
+  full-document schema validation or adversarial writer qualification. The port
+  retains the original shallow document decoder and bounded storage costs.
+* OTel instrumentation is preserved from the source adapter (low-cardinality
+  labels, no payload/key attributes), but this increment has no new real SDK
+  exporter/back-end qualification. Measured request counts use transport records.
+
+Review/integration belongs to the parent. No cloud, publish, tag, or push action
+is part of this change.
