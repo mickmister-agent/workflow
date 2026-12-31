@@ -36,7 +36,7 @@ extensions instead of importing fork-only `PendingRunDelivery`/`RunWriteFence`.
 
 ## Observed results
 
-Final full run: **7 tests passed, 0 failed**, approximately 51 seconds of tests
+Extended full run: **9 tests passed, 0 failed**, approximately 73 seconds of tests
 plus installation/typecheck. Tests are sequential and use real wall time, actual
 AWS SDK serialization/signing and loopback HTTP conditional PUTs. The transport
 is controlled, not an R2 emulator certification. Only fixed local dummy credentials
@@ -115,13 +115,9 @@ fencing, admitted answer/approval recovery, and nonterminal handling of this 503
 **The unchanged adapter is not a drop-in official-runtime adapter**, and this is
 not proof of a complete no-fork durable execution product.
 
-The successful-callback/failed-checkpoint case is intrinsically unresolved here.
-Neither variant durably records the returned receipt. Safe automatic continuation
-requires an external idempotency/reconciliation contract or a separately durable
-result protocol. Blind sweep/replay would weaken guarantees and is deliberately
-not tested or recommended. Nonterminal status alone is not exactly-once execution.
-The poison state is in memory; a restart needs an operational quarantine or safe
-external reconciliation policy before replay. That policy is **not implemented**.
+The original two successful-callback/failed-checkpoint probes remain unchanged.
+The extension below supplies a bounded application reconciliation policy, not an
+engine guarantee. Nonterminal status alone is not exactly-once execution.
 
 Not covered: timers/schedules, general upstream sweep, multiple simultaneous
 runtime drives sharing a wrapper, long-running heartbeat races, store failure on
@@ -133,5 +129,74 @@ in the parent process during child SIGKILL: this models durable remote storage,
 not a server restart. Takeover is tested directly at public store boundaries,
 not as proof that stale external callbacks can be forcibly stopped.
 
-Only experiment files and registry dependency metadata belong in this commit;
-the parent task owns integration and any upstream proposal.
+## Extension: external action recovery after failed STEP_FINISHED
+
+Read the actual s3-07 final reviewer response in `reviewer.jsonl` (the adjacent
+`reviewer.md` is only its assignment). Its experiment-only approval explicitly
+left restart quarantine and strict typing open.
+
+`protected-action.ts` uses exported `StepContext.id` (observed as
+`external:external-effect`, stable on recovery), qualified by run and protocol
+namespace. No history parsing or synthetic step completion is used. Before the
+first external request it conditionally creates an immutable S3 intent. A prior
+intent permits **lookup only**, never resend. A matching positive receiver receipt
+returns the prior result to the native callback so the official engine writes its
+own STEP_FINISHED. Missing/failed lookup blocks. Intent PUT errors, including
+ambiguous acknowledgments, block before send. A crash between intent and send can
+therefore permanently sacrifice availability; that is deliberate.
+
+The controlled receiver independently fsyncs one file containing both the effect
+and its keyed receipt before responding; its keyed PUT is idempotent. Tests close
+and recreate that receiver against the same directory after worker death. This is
+an application/receiver atomicity and retention contract, **not** something S3 or
+the workflow engine provides for arbitrary external services. The test measures
+one applied effect, not just one returned callback value. No receipt is stored in
+the workflow checkpoint before the injected 503.
+
+`action-child.ts` executes the real official runtime, catches the failed step
+checkpoint and deliberately attempts a subsequent protected action after
+swallowing that exception. The boundary health check rejects before even creating
+its intent. Worker then reports and receives SIGKILL, without orderly teardown.
+A fresh process uses public `runWorkflow({ recover: true })`; receiver lookup
+recovers the original result, with exactly one native STEP_FINISHED and one
+applied effect. With lookup disabled, fresh recovery blocks without sending and
+core unfortunately terminalizes the run as `errored`. A third fresh worker tests
+the durable intent directly and again blocks; it cannot claim the terminal run.
+This is durable **action quarantine**, not a new scheduler or a promise of native
+nonterminal quarantine. The parent transport remains alive across worker death;
+receiver disk persistence is also checked, but no machine/power-loss test is made.
+
+The protocol and `action-contract.ts` compile with `tsc --strict` against official
+exports, without casts or `any`. The compile-only fixture wires a real native
+step callback into `defineWorkflowRuntime` accepting an official
+`WorkflowExecutionStore`. **The unchanged fork adapter, old `any` boundary and
+behavioral worker are still transpilation-only.** Their known missing-contract
+compile reproduction remains. This is not a fully typed distributable S3 adapter.
+
+Measured loopback S3 HTTP operations (includes all adapter operations and explicit
+assertion reads; 404s are counted as failures alongside the single injected 503):
+
+| Phase | GET | PUT | HTTP >=400 |
+| --- | ---: | ---: | ---: |
+| Initial drive + failed checkpoint + verification | 11 | 6 | 3 |
+| Positive lookup recovery + verification | 12 | 6 | 0 |
+| Unknown recovery + third-worker audit + verification | 15 | 6 | 0 |
+
+The application protocol adds one GET and one conditional PUT for first intent,
+then one GET per recovery/audit; no intent updates, lists or per-action journal.
+Receiver traffic is one initial PUT; recovery is GET only (one for positive case,
+two for unknown including audit). Output prints measured counts on each run.
+
+Required upstream improvement remains precise: surface storage interruption as a
+typed non-application outcome, stop further callbacks on failed persistence, and
+preserve nonterminal recovery/quarantine rather than classifying missing external
+outcomes as ordinary handler errors. Propagate claim fences through the official
+store contract for a fully typed adapter. No engine hook can eliminate the need
+for a reliable receiver receipt/idempotency/atomicity contract. The wrapper health
+check protects only actions routed through it, not arbitrary handler side effects.
+Concurrent applications must share the same immutable intent namespace and action
+semantics; namespace drift, receipt expiry, malicious receivers and arbitrary
+payload equivalence are unqualified. This is **not general exactly-once**.
+
+Only experiment files belong in this commit; the parent task owns integration
+and any upstream proposal.
