@@ -181,6 +181,44 @@ test('release drains in-flight renewal, is idempotent, and closes unused and mis
   } finally { gate?.release(); finish.resolve(); await outcome; await worker.release(); store.close(); await s3.close() }
 })
 
+for (const teardown of ['explicit', 'drive'] as const) {
+  test(`synchronous abort-listener release shares cleanup during ${teardown} teardown`, { timeout: 20000 }, async () => {
+    const id = `reentrant-${teardown}`
+    const { s3, store } = await fixture(id)
+    let releases = 0
+    const releaseRunLease = store.releaseRunLease.bind(store)
+    store.releaseRunLease = args => { releases++; return releaseRunLease(args) }
+    const worker = await claimSingleRun(store, { runId: id, owner: 'a', leaseMs: 15000, autoRenew: { intervalMs: 1200 } })
+    let nested: Promise<void> | undefined
+    let listenerClosed = false
+    worker.signal.addEventListener('abort', () => {
+      try { worker.assertHealthy() } catch { listenerClosed = true }
+      nested = worker.release()
+      // Observe rejection immediately, including on the unfixed implementation.
+      void nested.catch(() => {})
+    }, { once: true })
+    try {
+      if (teardown === 'explicit') {
+        const outer = worker.release()
+        const results = await Promise.allSettled([outer, nested!])
+        assert.equal(nested, outer, 'abort listener receives the already-cached release promise')
+        assert.deepEqual(results.map(result => result.status), ['fulfilled', 'fulfilled'])
+      } else {
+        const workflow = createWorkflow({ id, version: 'v1' }).handler(async () => 42)
+        assert.equal((await worker.drive(workflow))?.output, 42, 'normal drive teardown succeeds')
+      }
+      assert.ok(nested, 'abort listener ran synchronously during release')
+      assert.equal(worker.release(), nested, 'later callers receive the same promise')
+      await nested
+      assert.equal(listenerClosed, true, 'closed before abort dispatch')
+      assert.equal(releases, 1, 'one storage release')
+      assert.equal((await store.loadRun(id))?.lease, undefined)
+      assert.equal(s3.attempts.filter(a => a.status === 412).length, 0, 'no competing conditional release')
+      await quiet(s3)
+    } finally { await worker.release().catch(() => {}); store.close(); await s3.close() }
+  })
+}
+
 test('manual mode has no automatic renewals; ownership loss latches and aborts', { timeout: 20000 }, async () => {
   const { s3, store } = await fixture('manual')
   try {

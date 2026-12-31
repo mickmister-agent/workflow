@@ -94,12 +94,12 @@ export async function claimSingleRun(store: S3WorkflowStore, args: {
     if (releasing) return releasing
     closed = true
     stop()
-    controller.abort(new Error('Single-run worker closed'))
-    // No new work admitted; wait for already-issued writes/renewals before release.
-    releasing = (async () => {
-      await tail
+    // Cache before abort: synchronous listeners may reenter release().
+    // No new work admitted; drain already-issued writes/renewals before cleanup.
+    releasing = tail.then(async () => {
       await store.releaseRunLease({ runId: args.runId, leaseOwner: args.owner, leaseGeneration: generation })
-    })()
+    })
+    controller.abort(new Error('Single-run worker closed'))
     return releasing
   }
   const runStore = createRunStoreAdapter({
